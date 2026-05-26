@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 // RegisterFederationRoutes mounts the Edge-internal federation admin
 // endpoints (#22 F3). All are super_admin-only: pairing this Edge with a
 // Vantage is an instance-wide action, not per-tenant.
-func RegisterFederationRoutes(api fiber.Router, cfg Config) {
+func RegisterFederationRoutes(api fiber.Router, cfg Config, serverCtx context.Context) {
 	// Tenant-readable, minimal network indicator (any authed user),
 	// mirroring /tailscale/connection's read-only transparency card.
 	// Carries only whether this Edge is paired and the Vantage URL —
@@ -46,7 +47,7 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 
 	// Consume the bundle and pair: join tailnet, register, persist token,
 	// start the poll loop.
-	fed.Post("/bootstrap", bootstrapHandlerFunc(cfg))
+	fed.Post("/bootstrap", bootstrapHandlerFunc(cfg, serverCtx))
 
 	// Full federation status for the Settings → Federation page.
 	fed.Get("/status", func(c *fiber.Ctx) error {
@@ -60,7 +61,7 @@ var federationBootstrap = federation.Bootstrap
 
 // bootstrapHandlerFunc handles POST /federation/bootstrap: consume the
 // bundle and pair (join tailnet, register, persist token, start poll loop).
-func bootstrapHandlerFunc(cfg Config) fiber.Handler {
+func bootstrapHandlerFunc(cfg Config, serverCtx context.Context) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		var bundle federation.EnrollmentBundle
 		if err := c.BodyParser(&bundle); err != nil {
@@ -71,17 +72,23 @@ func bootstrapHandlerFunc(cfg Config) fiber.Handler {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 		userID, _ := c.Locals("user_id").(string)
-		// Detach from the request context: the operator's browser
-		// disconnecting mid-pair must NOT abort an in-flight bootstrap.
-		// Vantage may consume the single-use enrollment token at any moment
-		// after Register starts, so an aborted bootstrap can strand the
-		// operator with a consumed token and a half-paired Edge (codex
-		// round-2 #3). 5 min is a hard upper bound (worst case: slow tailnet
-		// join + registration round-trip); bootstrap typically finishes in
-		// well under 30s while the operator waits on the wizard.
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		// Detach from the REQUEST context (client disconnect mid-pair must
+		// not abort an in-flight bootstrap — Vantage may consume the
+		// single-use enrollment token any moment after Register starts;
+		// codex round-2 #3) but inherit from the SERVER lifecycle context,
+		// so a server shutdown cancels it instead of stalling shutdown for
+		// up to 5 minutes (codex round-3 #3).
+		ctx, cancel := context.WithTimeout(serverCtx, 5*time.Minute)
 		defer cancel()
 		if err := federationBootstrap(ctx, bundle, cfg.BuildVersion); err != nil {
+			// A shutdown-cancelled bootstrap is not a pairing failure.
+			if errors.Is(err, context.Canceled) && serverCtx.Err() != nil {
+				slog.Warn("federation bootstrap canceled by server shutdown; partial state may exist",
+					"remediation", "verify Vantage state and re-run bootstrap if needed")
+				return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
+					"error": "server shutdown during bootstrap", "code": "server_shutting_down",
+				})
+			}
 			status, code := bootstrapErrStatus(err)
 			// Surface Vantage's backoff to the operator's UI on a throttle.
 			var rl *federation.RateLimitedError

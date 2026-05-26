@@ -130,7 +130,7 @@ func TestBootstrapHandler_DetachesFromRequestContext(t *testing.T) {
 		c.Locals("user_id", "u1")
 		return c.Next()
 	})
-	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}))
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
 
 	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
 	req.Header.Set("Content-Type", "application/json")
@@ -163,7 +163,7 @@ func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
 
 	app := fiber.New()
 	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
-	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}))
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
 
 	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
 	req.Header.Set("Content-Type", "application/json")
@@ -183,5 +183,43 @@ func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if body.Code != "vantage_rate_limited" {
 		t.Errorf("code = %q, want vantage_rate_limited", body.Code)
+	}
+}
+
+// TestBootstrapHandler_ServerShutdownCancels proves a server-lifecycle
+// cancellation aborts an in-flight bootstrap and surfaces 503
+// server_shutting_down (codex round-3 #3) — the complement of the
+// client-disconnect test above (which shows disconnect does NOT abort).
+func TestBootstrapHandler_ServerShutdownCancels(t *testing.T) {
+	setupHandlerDB(t)
+	orig := federationBootstrap
+	t.Cleanup(func() { federationBootstrap = orig })
+	federationBootstrap = func(ctx context.Context, b federation.EnrollmentBundle, ver string) error {
+		<-ctx.Done() // server shutdown propagates to the detached bootstrap ctx
+		return ctx.Err()
+	}
+
+	serverCtx, serverCancel := context.WithCancel(context.Background())
+	serverCancel() // simulate shutdown already underway
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, serverCtx))
+
+	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if body.Code != "server_shutting_down" {
+		t.Errorf("code = %q, want server_shutting_down", body.Code)
 	}
 }

@@ -208,6 +208,14 @@ func main() {
 	// is warm by the time the first AI request lands.
 	aiCtx, aiCancel := context.WithCancel(context.Background())
 	defer aiCancel()
+
+	// serverCtx is canceled on shutdown (not on client disconnect). The
+	// federation bootstrap handler derives its detached 5-minute timeout
+	// from it so an in-flight pair is aborted by shutdown instead of
+	// stalling it (codex round-3 #3).
+	serverCtx, serverCancel := context.WithCancel(context.Background())
+	defer serverCancel()
+
 	ai.StartKillSwitchWatcher(aiCtx)
 	// Stage 3: rollback orchestrator polls every 30s for action-tier
 	// outcomes. No-op if the AI tab is hidden (no capabilities at act_low+).
@@ -422,7 +430,7 @@ func main() {
 	handlers.RegisterTailscaleRoutes(api)
 
 	// Federation (F3, #22): super_admin-only pairing endpoints.
-	handlers.RegisterFederationRoutes(api, cfg)
+	handlers.RegisterFederationRoutes(api, cfg, serverCtx)
 
 	// Ticket routes
 	handlers.RegisterTicketRoutes(api, cfg)
@@ -693,6 +701,7 @@ func main() {
 	go func() {
 		<-quit
 		slog.Info("shutting down server...")
+		serverCancel() // cancel in-flight detached ops (e.g. federation bootstrap)
 		close(offlineDone)
 		federation.Stop()
 		if err := app.Shutdown(); err != nil {
