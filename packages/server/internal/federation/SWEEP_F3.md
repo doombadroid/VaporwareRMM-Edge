@@ -155,3 +155,30 @@ All other phases: compliant, several with explicit documented tradeoffs
 Net: one likely-Codex-round avoided (schema constraints) and one design
 ambiguity resolved up front. Expectation for the Codex pass: clean or one
 minor finding.
+
+---
+
+## Codex round-1 findings (addressed)
+
+Codex's first review found 6 findings (3×P1, 2×P2, 1×P3), all fixed:
+
+| # | Pri | Fix | Test |
+|---|-----|-----|------|
+| 1 | P1 | bootstrap persists config/JWT key only after the token commit; clears the token on partial-write failure (all-or-nothing) | `TestBootstrap_ConfigPersistFails_TokenCleared` |
+| 2 | P1 | token store uses `os.CreateTemp` (unique temp) instead of a fixed `.new`, so concurrent `Set()` can't collide | `TestFileTokenStore_AtomicWrite_ConcurrentSetsNoInterference` (`-race`) |
+| 3 | P1 | bootstrap preserves existing Tailscale flags (`tailscale debug prefs` → re-passed on `up`) | `TestCLITailscale_Up_PreservesExistingFlags`, `...TolerantOfMissingPrefs` |
+| 4 | P2 | bootstrap errors classified via sentinels (400/503/500) instead of blanket 500 | `TestBootstrapErrStatus`, `TestBootstrap_ExpiredBundle_WrapsBundleValidation` |
+| 5 | P2 | runtime honors `Retry-After` on 429 instead of retrying at the base interval | `TestRuntime_HonorsRetryAfter` |
+| 6 | P3 | `atomicWriteFile` surfaces directory-fsync errors instead of swallowing them | see note below |
+
+**Finding 6 test note:** propagation is mechanically verified by code
+review; a dedicated failure-injection unit test would require a mock
+filesystem (directory `fsync` does not fail on a healthy Linux tmpdir, so
+it can't be triggered from a normal `go test`). The happy-path token-store
+tests confirm the dir-fsync success path does not regress.
+
+The categories these 6 findings revealed (file-system concurrency,
+external-CLI invocation, HTTP error classification, protocol-courtesy
+backoff, generalized state-mutation error propagation, handler-level —
+not just DB-level — mutation ordering) are folded into the extended
+8-phase audit pattern posted to issue #22 for F4–F8.

@@ -164,9 +164,20 @@ func atomicWriteFile(path string, data []byte) error {
 		return fmt.Errorf("federation token store: rename: %w", err)
 	}
 	cleanup = false
-	if d, derr := os.Open(filepath.Dir(path)); derr == nil {
-		_ = d.Sync()
+	// Directory fsync is part of the durability contract: the rename is
+	// durable across power loss only once the parent directory's metadata
+	// is flushed. Surface failures instead of swallowing them, so Set
+	// never reports success on a half-durable write (codex round-1 #6).
+	d, derr := os.Open(dir)
+	if derr != nil {
+		return fmt.Errorf("federation token store: open dir for fsync: %w", derr)
+	}
+	if err := d.Sync(); err != nil {
 		_ = d.Close()
+		return fmt.Errorf("federation token store: directory fsync failed: %w", err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("federation token store: directory close failed: %w", err)
 	}
 	return nil
 }
