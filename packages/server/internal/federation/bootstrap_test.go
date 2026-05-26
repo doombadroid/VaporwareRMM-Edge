@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -169,6 +170,43 @@ func TestBootstrap_Register409_Consumed(t *testing.T) {
 	}
 	if started != nil {
 		t.Error("runtime started despite 409")
+	}
+}
+
+func TestBootstrap_ConfigPersistFails_TokenCleared(t *testing.T) {
+	// Register succeeds (token persisted), but SaveConfig then fails. The
+	// token must be cleared so MaybeStart never sees a new config paired
+	// with a stale token (codex round-1 #1).
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id":               "e1",
+		"edge_token":            "vet_committed",
+		"token_expires_at":      time.Now().Add(30 * 24 * time.Hour).Unix(),
+		"poll_interval_seconds": 15,
+	})
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{id: "n", ip: "100.64.0.1"}, store, srv.Client(), &audited, &started)
+	// Force SaveConfig to fail: a regular file as the parent makes
+	// MkdirAll(parent) fail with ENOTDIR.
+	blocker := filepath.Join(t.TempDir(), "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deps.configPath = filepath.Join(blocker, "federation.json")
+
+	err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if err == nil {
+		t.Fatal("expected error when config persist fails")
+	}
+	if store.clearCount() < 1 {
+		t.Errorf("token not cleared on partial failure (clearCount=%d)", store.clearCount())
+	}
+	if tok, _ := store.snapshot(); tok != "" {
+		t.Errorf("token still present after cleanup: %q", tok)
+	}
+	if started != nil {
+		t.Error("runtime started despite partial-bootstrap failure")
 	}
 }
 

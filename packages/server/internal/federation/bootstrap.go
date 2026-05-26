@@ -197,18 +197,25 @@ func Bootstrap(ctx context.Context, b EnrollmentBundle, edgeVersion string) erro
 
 // bootstrapWith runs the bootstrap sequence against injected deps.
 //
-// Ordering is deliberate (reads/validation first, network + mutations
-// after). Two failure surfaces require compensation and are logged
-// loudly:
+// Persistence is ordered so the Edge token is the single commit point and
+// on-disk state is all-or-nothing. config (federation.json) and the
+// Vantage JWT key are written ONLY after a successful Register + token
+// persist; if either later write fails, the token is cleared so a
+// subsequent MaybeStart never combines a new VantageURL with a stale token
+// from a prior pairing (codex round-1 #1).
 //
-//   - Register fails AFTER the tailnet join: the tailnet membership
-//     persists. We do NOT auto-leave because the bundle's auth key is
-//     single-use and already consumed by the join (#22 Q3); an operator
-//     abandoning the pair must `tailscale logout` manually.
-//   - The Edge token is issued but cannot be persisted (TokenPersistError):
-//     Vantage believes the token is live but the Edge cannot store it. We
-//     log the floating token so an operator can intervene; the Edge will
-//     otherwise 401 on next request and need a fresh enrollment bundle.
+// Failure surfaces, logged loudly:
+//
+//   - Register fails after the tailnet join: tailnet membership persists.
+//     We do NOT auto-leave — the bundle's auth key is single-use and
+//     already consumed by the join (#22 Q3); abandoning the pair needs a
+//     manual `tailscale logout`. No persistent Edge state was written.
+//   - Edge token issued but unpersistable (TokenPersistError): Vantage
+//     believes the token is live but the Edge can't store it; logged for
+//     manual recovery. No config/key was written.
+//   - config or JWT-key write fails after the token persisted: the token
+//     is cleared (and the config file removed) so no partial state
+//     survives; the operator re-runs bootstrap.
 func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) error {
 	// ---- Phase 1: validate (no side effects) ----
 	if _, err := ValidateBundle(b); err != nil {
@@ -221,15 +228,7 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		return fmt.Errorf("federation bootstrap: %w", err)
 	}
 
-	// ---- Phase 2: persist non-secret config + JWT public key ----
-	if err := SaveConfig(d.configPath, FederationConfig{VantageURL: b.VantageURL, TenantID: b.TenantID}); err != nil {
-		return fmt.Errorf("federation bootstrap: persist config: %w", err)
-	}
-	if err := persistVantageJWTKey(d.jwtKeyPath, b.VantageJWTPublicKey); err != nil {
-		return fmt.Errorf("federation bootstrap: persist jwt public key: %w", err)
-	}
-
-	// ---- Phase 3: join tailnet ----
+	// ---- Phase 2: join tailnet ----
 	hostname := ""
 	if d.hostname != nil {
 		if h, err := d.hostname(); err == nil {
@@ -249,7 +248,7 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		return fmt.Errorf("federation bootstrap: read tailnet identity: %w", err)
 	}
 
-	// ---- Phase 4: register ----
+	// ---- Phase 3: register (Register persists the Edge token = commit) ----
 	client := NewClient(Config{
 		VantageURL:  b.VantageURL,
 		EdgeVersion: d.edgeVersion,
@@ -280,7 +279,27 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		return fmt.Errorf("federation bootstrap: register: %w", err)
 	}
 
-	// ---- Phase 5: side effects after the token is durable ----
+	// ---- Phase 4: persist config + JWT key, AFTER the token commit ----
+	// All-or-nothing: if either write fails, clear the just-persisted
+	// token so a later MaybeStart never combines a new VantageURL with a
+	// stale token from a prior pairing (codex round-1 #1).
+	if err := SaveConfig(d.configPath, FederationConfig{VantageURL: b.VantageURL, TenantID: b.TenantID}); err != nil {
+		if clearErr := d.tokenStore.Clear(); clearErr != nil {
+			slog.Error("federation bootstrap: config persist failed AND token cleanup failed; manual intervention required",
+				"config_error", err, "clear_error", clearErr)
+		}
+		return fmt.Errorf("federation bootstrap: persist config: %w", err)
+	}
+	if err := persistVantageJWTKey(d.jwtKeyPath, b.VantageJWTPublicKey); err != nil {
+		if clearErr := d.tokenStore.Clear(); clearErr != nil {
+			slog.Error("federation bootstrap: jwt key persist failed AND token cleanup failed; manual intervention required",
+				"jwt_error", err, "clear_error", clearErr)
+		}
+		_ = os.Remove(d.configPath) // best-effort: revert the config just written
+		return fmt.Errorf("federation bootstrap: persist jwt public key: %w", err)
+	}
+
+	// ---- Phase 5: side effects after all state is durable ----
 	if d.auditPaired != nil {
 		d.auditPaired(resp.EdgeID, b.VantageURL)
 	}

@@ -15,12 +15,13 @@ import (
 // ---- in-memory fakes ----
 
 type memTokenStore struct {
-	mu        sync.Mutex
-	token     string
-	expiresAt time.Time
-	setCalls  int
-	setErr    error
-	getErr    error
+	mu         sync.Mutex
+	token      string
+	expiresAt  time.Time
+	setCalls   int
+	clearCalls int
+	setErr     error
+	getErr     error
 }
 
 func (m *memTokenStore) Get() (string, time.Time, error) {
@@ -41,7 +42,13 @@ func (m *memTokenStore) Clear() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.token, m.expiresAt = "", time.Time{}
+	m.clearCalls++
 	return nil
+}
+func (m *memTokenStore) clearCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.clearCalls
 }
 func (m *memTokenStore) snapshot() (string, int) {
 	m.mu.Lock()
