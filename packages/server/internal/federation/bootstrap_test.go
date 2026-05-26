@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -187,7 +188,7 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 	runner := func(ctx context.Context, args ...string) ([]byte, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "debug" && args[1] == "prefs":
-			return []byte(`{"RunSSH":true,"RouteAll":true,"CorpDNS":false,"OperatorUser":"alice","AdvertiseRoutes":["10.0.0.0/24","0.0.0.0/0","::/0"]}`), nil
+			return []byte(`{"RunSSH":true,"RouteAll":true,"CorpDNS":false,"ShieldsUp":true,"OperatorUser":"alice","AdvertiseRoutes":["10.0.0.0/24","0.0.0.0/0","::/0"]}`), nil
 		case args[0] == "up":
 			upArgs = append([]string(nil), args...)
 			return nil, nil
@@ -200,16 +201,41 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 	}
 	for _, want := range []string{
 		"up", "--authkey=tskey-auth-x", "--hostname=edge-1",
-		"--ssh", "--accept-routes", "--operator=alice",
-		"--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
+		"--ssh=true", "--accept-routes=true", "--accept-dns=false", "--shields-up=true",
+		"--operator=alice", "--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
 	} {
 		if !containsArg(upArgs, want) {
 			t.Errorf("tailscale up missing %q; got %v", want, upArgs)
 		}
 	}
-	// CorpDNS was false → --accept-dns must NOT be re-passed.
-	if containsArg(upArgs, "--accept-dns") {
-		t.Errorf("--accept-dns should be absent (CorpDNS=false); got %v", upArgs)
+}
+
+func TestFlagsFromPrefs_BooleanFlagsAlwaysExplicit(t *testing.T) {
+	cases := []struct {
+		name      string
+		prefs     tailscalePrefs
+		wantFlags []string
+	}{
+		// Default-drift guard: every bool flag is emitted with its value,
+		// both directions, so a false value can't silently revert to a
+		// Tailscale default (e.g. accept-dns defaults true).
+		{"all false", tailscalePrefs{}, []string{"--ssh=false", "--accept-routes=false", "--accept-dns=false", "--shields-up=false"}},
+		{"corp_dns_true", tailscalePrefs{CorpDNS: true}, []string{"--accept-dns=true"}},
+		{"corp_dns_false", tailscalePrefs{CorpDNS: false}, []string{"--accept-dns=false"}},
+		{"route_all_true", tailscalePrefs{RouteAll: true}, []string{"--accept-routes=true"}},
+		{"route_all_false", tailscalePrefs{RouteAll: false}, []string{"--accept-routes=false"}},
+		{"run_ssh_true", tailscalePrefs{RunSSH: true}, []string{"--ssh=true"}},
+		{"shields_up_true", tailscalePrefs{ShieldsUp: true}, []string{"--shields-up=true"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := flagsFromPrefs(tc.prefs)
+			for _, want := range tc.wantFlags {
+				if !slices.Contains(got, want) {
+					t.Errorf("flagsFromPrefs(%+v): want %q in %v", tc.prefs, want, got)
+				}
+			}
+		})
 	}
 }
 

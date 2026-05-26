@@ -197,9 +197,10 @@ func (c cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) 
 // tailscalePrefs is the subset of `tailscale debug prefs` we map back to
 // `tailscale up` flags.
 type tailscalePrefs struct {
-	RunSSH          bool     `json:"RunSSH"`
-	RouteAll        bool     `json:"RouteAll"` // --accept-routes
-	CorpDNS         bool     `json:"CorpDNS"`  // --accept-dns
+	RunSSH          bool     `json:"RunSSH"`    // --ssh
+	RouteAll        bool     `json:"RouteAll"`  // --accept-routes
+	CorpDNS         bool     `json:"CorpDNS"`   // --accept-dns (Tailscale default is TRUE)
+	ShieldsUp       bool     `json:"ShieldsUp"` // --shields-up
 	OperatorUser    string   `json:"OperatorUser"`
 	AdvertiseRoutes []string `json:"AdvertiseRoutes"`
 }
@@ -219,16 +220,24 @@ func captureExistingTailscaleFlags(ctx context.Context, run func(ctx context.Con
 	return flagsFromPrefs(p), nil
 }
 
+// flagsFromPrefs maps captured prefs to `tailscale up` flags. Boolean
+// flags are emitted EXPLICITLY (--flag=true/false), never by omission:
+// several Tailscale bool prefs default to true (notably --accept-dns), so
+// omitting the flag when the recorded value is false would silently flip
+// the Edge back to the default on re-join (codex round-2 #1). String- and
+// presence-valued flags (--operator, --advertise-routes,
+// --advertise-exit-node) keep emit-when-set semantics.
+//
+// --exit-node-allow-lan-access is intentionally NOT replayed: it is only
+// valid alongside --exit-node (which we don't capture, as it concerns
+// USING an exit node rather than advertising one), and Tailscale rejects
+// it standalone.
 func flagsFromPrefs(p tailscalePrefs) []string {
-	var flags []string
-	if p.RunSSH {
-		flags = append(flags, "--ssh")
-	}
-	if p.RouteAll {
-		flags = append(flags, "--accept-routes")
-	}
-	if p.CorpDNS {
-		flags = append(flags, "--accept-dns")
+	flags := []string{
+		fmt.Sprintf("--ssh=%t", p.RunSSH),
+		fmt.Sprintf("--accept-routes=%t", p.RouteAll),
+		fmt.Sprintf("--accept-dns=%t", p.CorpDNS),
+		fmt.Sprintf("--shields-up=%t", p.ShieldsUp),
 	}
 	if p.OperatorUser != "" {
 		flags = append(flags, "--operator="+p.OperatorUser)
