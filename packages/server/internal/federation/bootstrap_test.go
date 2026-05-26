@@ -173,6 +173,68 @@ func TestBootstrap_Register409_Consumed(t *testing.T) {
 	}
 }
 
+func containsArg(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
+	var upArgs []string
+	runner := func(ctx context.Context, args ...string) ([]byte, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "debug" && args[1] == "prefs":
+			return []byte(`{"RunSSH":true,"RouteAll":true,"CorpDNS":false,"OperatorUser":"alice","AdvertiseRoutes":["10.0.0.0/24","0.0.0.0/0","::/0"]}`), nil
+		case args[0] == "up":
+			upArgs = append([]string(nil), args...)
+			return nil, nil
+		}
+		return nil, nil
+	}
+	ts := cliTailscale{run: runner}
+	if err := ts.Up(context.Background(), "tskey-auth-x", "edge-1"); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	for _, want := range []string{
+		"up", "--authkey=tskey-auth-x", "--hostname=edge-1",
+		"--ssh", "--accept-routes", "--operator=alice",
+		"--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
+	} {
+		if !containsArg(upArgs, want) {
+			t.Errorf("tailscale up missing %q; got %v", want, upArgs)
+		}
+	}
+	// CorpDNS was false → --accept-dns must NOT be re-passed.
+	if containsArg(upArgs, "--accept-dns") {
+		t.Errorf("--accept-dns should be absent (CorpDNS=false); got %v", upArgs)
+	}
+}
+
+func TestCLITailscale_Up_TolerantOfMissingPrefs(t *testing.T) {
+	var upArgs []string
+	runner := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "debug" {
+			return nil, errors.New("tailscale not running")
+		}
+		if args[0] == "up" {
+			upArgs = append([]string(nil), args...)
+			return nil, nil
+		}
+		return nil, nil
+	}
+	ts := cliTailscale{run: runner}
+	if err := ts.Up(context.Background(), "tskey-auth-x", "edge-1"); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	// Fallback: just up + authkey + hostname, no captured flags.
+	if len(upArgs) != 3 || upArgs[0] != "up" || !containsArg(upArgs, "--authkey=tskey-auth-x") || !containsArg(upArgs, "--hostname=edge-1") {
+		t.Errorf("expected fallback [up --authkey --hostname], got %v", upArgs)
+	}
+}
+
 func TestBootstrap_ConfigPersistFails_TokenCleared(t *testing.T) {
 	// Register succeeds (token persisted), but SaveConfig then fails. The
 	// token must be cleared so MaybeStart never sees a new config paired

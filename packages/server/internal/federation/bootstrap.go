@@ -121,23 +121,60 @@ type tailscaleJoiner interface {
 }
 
 // cliTailscale invokes the tailscale CLI (Edge's existing pattern; cf.
-// handlers/integrations.go).
-type cliTailscale struct{}
+// handlers/integrations.go). run is the command seam — production shells
+// out to the tailscale binary; tests inject a fake.
+type cliTailscale struct {
+	run func(ctx context.Context, args ...string) ([]byte, error)
+}
 
-func (cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
+// newCLITailscale builds a cliTailscale backed by the real tailscale
+// binary. Stderr from a failed command is folded into the error so
+// operational messages ("requires mentioning all non-default flags", etc.)
+// surface to the caller.
+func newCLITailscale() cliTailscale {
+	return cliTailscale{run: func(ctx context.Context, args ...string) ([]byte, error) {
+		out, err := exec.CommandContext(ctx, "tailscale", args...).Output()
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+				return out, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(ee.Stderr)))
+			}
+		}
+		return out, err
+	}}
+}
+
+// Up joins the tailnet with the bundle's auth key. `tailscale up` resets
+// any non-default flag that isn't repeated on the invocation, so we first
+// capture the Edge's current preferences and re-pass the common flags
+// (codex round-1 #3). Capture is best-effort: on failure we warn and
+// proceed with just --authkey, which works on a fresh Edge and only risks
+// the "requires mentioning all non-default flags" error on an Edge that
+// already had custom Tailscale config.
+//
+// Preserved flags: --ssh, --advertise-exit-node, --advertise-routes,
+// --operator, --accept-routes, --accept-dns. Other custom flags may need
+// to be re-set manually after bootstrap.
+func (c cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
+	flags, err := captureExistingTailscaleFlags(ctx, c.run)
+	if err != nil {
+		slog.Warn("federation bootstrap: could not capture existing tailscale flags; bootstrap may fail if this Edge has non-default tailscale config",
+			"error", err)
+		flags = nil
+	}
 	args := []string{"up", "--authkey=" + authKey}
 	if hostname != "" {
 		args = append(args, "--hostname="+hostname)
 	}
-	out, err := exec.CommandContext(ctx, "tailscale", args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("tailscale up: %w: %s", err, strings.TrimSpace(string(out)))
+	args = append(args, flags...)
+	if _, err := c.run(ctx, args...); err != nil {
+		return fmt.Errorf("tailscale up: %w", err)
 	}
 	return nil
 }
 
-func (cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
-	out, err := exec.CommandContext(ctx, "tailscale", "status", "--json").Output()
+func (c cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
+	out, err := c.run(ctx, "status", "--json")
 	if err != nil {
 		return "", "", fmt.Errorf("tailscale status: %w", err)
 	}
@@ -155,6 +192,66 @@ func (cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
 		ip = st.Self.TailscaleIPs[0]
 	}
 	return st.Self.ID, ip, nil
+}
+
+// tailscalePrefs is the subset of `tailscale debug prefs` we map back to
+// `tailscale up` flags.
+type tailscalePrefs struct {
+	RunSSH          bool     `json:"RunSSH"`
+	RouteAll        bool     `json:"RouteAll"` // --accept-routes
+	CorpDNS         bool     `json:"CorpDNS"`  // --accept-dns
+	OperatorUser    string   `json:"OperatorUser"`
+	AdvertiseRoutes []string `json:"AdvertiseRoutes"`
+}
+
+// captureExistingTailscaleFlags reads the Edge's current Tailscale prefs
+// (`tailscale debug prefs` dumps the prefs struct) and maps them to the
+// `up` flags that must be repeated to avoid being stripped.
+func captureExistingTailscaleFlags(ctx context.Context, run func(ctx context.Context, args ...string) ([]byte, error)) ([]string, error) {
+	out, err := run(ctx, "debug", "prefs")
+	if err != nil {
+		return nil, fmt.Errorf("tailscale debug prefs: %w", err)
+	}
+	var p tailscalePrefs
+	if err := json.Unmarshal(out, &p); err != nil {
+		return nil, fmt.Errorf("parse tailscale prefs: %w", err)
+	}
+	return flagsFromPrefs(p), nil
+}
+
+func flagsFromPrefs(p tailscalePrefs) []string {
+	var flags []string
+	if p.RunSSH {
+		flags = append(flags, "--ssh")
+	}
+	if p.RouteAll {
+		flags = append(flags, "--accept-routes")
+	}
+	if p.CorpDNS {
+		flags = append(flags, "--accept-dns")
+	}
+	if p.OperatorUser != "" {
+		flags = append(flags, "--operator="+p.OperatorUser)
+	}
+	// Advertising as an exit node is sugar for advertising the default
+	// routes; split them out so we re-pass --advertise-exit-node plus any
+	// genuine subnet routes.
+	var subnet []string
+	exitNode := false
+	for _, r := range p.AdvertiseRoutes {
+		if r == "0.0.0.0/0" || r == "::/0" {
+			exitNode = true
+			continue
+		}
+		subnet = append(subnet, r)
+	}
+	if exitNode {
+		flags = append(flags, "--advertise-exit-node")
+	}
+	if len(subnet) > 0 {
+		flags = append(flags, "--advertise-routes="+strings.Join(subnet, ","))
+	}
+	return flags
 }
 
 // bootstrapDeps are the injectable seams Bootstrap runs against.
@@ -178,7 +275,7 @@ type bootstrapDeps struct {
 // the poll loop. edgeVersion is the semver reported to Vantage (#22 Q6).
 func Bootstrap(ctx context.Context, b EnrollmentBundle, edgeVersion string) error {
 	return bootstrapWith(ctx, b, bootstrapDeps{
-		ts:          cliTailscale{},
+		ts:          newCLITailscale(),
 		tokenStore:  NewFileTokenStore(TokenStorePath()),
 		httpClient:  &http.Client{Timeout: 30 * time.Second},
 		hostname:    os.Hostname,
