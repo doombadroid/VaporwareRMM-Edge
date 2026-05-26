@@ -19,6 +19,7 @@ import (
 var testTables = []string{
 	// User-facing tenant data
 	"audit_logs",
+	"vantage_audit_checkpoints", // F3 federation cross-attestation log (#22 Q9)
 	"devices",
 	"agent_tokens",
 	"tickets",

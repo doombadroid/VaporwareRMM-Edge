@@ -1254,6 +1254,41 @@ func RunMigrations(dialect string) error {
 				rotated_at INTEGER
 			);`,
 		},
+		{
+			Version: "053",
+			Name:    "vantage_audit_checkpoints",
+			// F3 federation (#22 Q9). Edge records Vantage's audit
+			// chain head from every poll response. Symmetric to
+			// Vantage's audit_checkpoints table (F2).
+			//
+			// Append-only OBSERVATION log: the same (chain_seq,
+			// signature) is recorded on every poll until Vantage's
+			// chain advances, so there is deliberately NO UNIQUE
+			// constraint on chain_seq — uniqueness here would reject
+			// legitimate repeat observations. (Contrast the chain
+			// table itself, audit_logs.chain_seq, where duplicate seq
+			// values WOULD be corruption.)
+			//
+			// id is INTEGER AUTOINCREMENT on SQLite, BIGSERIAL on
+			// Postgres. Index on recorded_at serves the linear
+			// verification read (Q9 v1.1 CLI, deferred).
+			SQL: `CREATE TABLE IF NOT EXISTS vantage_audit_checkpoints (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				chain_seq BIGINT NOT NULL,
+				signature TEXT NOT NULL,
+				recorded_at BIGINT NOT NULL,
+				recorded_during TEXT
+			);
+			CREATE INDEX IF NOT EXISTS idx_vantage_checkpoints_recorded_at ON vantage_audit_checkpoints(recorded_at);`,
+			PostgresSQL: `CREATE TABLE IF NOT EXISTS vantage_audit_checkpoints (
+				id BIGSERIAL PRIMARY KEY,
+				chain_seq BIGINT NOT NULL,
+				signature TEXT NOT NULL,
+				recorded_at BIGINT NOT NULL,
+				recorded_during TEXT
+			);
+			CREATE INDEX IF NOT EXISTS idx_vantage_checkpoints_recorded_at ON vantage_audit_checkpoints(recorded_at);`,
+		},
 	}
 
 	for _, m := range migrations {
