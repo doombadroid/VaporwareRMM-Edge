@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"errors"
+	"strconv"
 	"time"
 
 	"vaporrmm/server/internal/auth"
@@ -82,6 +83,11 @@ func bootstrapHandlerFunc(cfg Config) fiber.Handler {
 		defer cancel()
 		if err := federationBootstrap(ctx, bundle, cfg.BuildVersion); err != nil {
 			status, code := bootstrapErrStatus(err)
+			// Surface Vantage's backoff to the operator's UI on a throttle.
+			var rl *federation.RateLimitedError
+			if errors.As(err, &rl) && rl.RetryAfter > 0 {
+				c.Set("Retry-After", strconv.Itoa(int(rl.RetryAfter.Seconds())))
+			}
 			events.AuditLog(userID, "federation.pair_failed", "federation", bundle.TenantID, err.Error(), c.IP())
 			return c.Status(status).JSON(fiber.Map{"error": err.Error(), "code": code})
 		}
@@ -102,6 +108,11 @@ func bootstrapErrStatus(err error) (int, string) {
 		return fiber.StatusConflict, "enrollment_consumed"
 	case errors.Is(err, federation.ErrVersionTooOld):
 		return fiber.StatusUpgradeRequired, "edge_version_below_minimum"
+	case errors.Is(err, federation.ErrRateLimited):
+		// 503 not 429: the throttle is Vantage→Edge, not the operator's
+		// browser → Edge. "Service unavailable, retry after N" lets the
+		// wizard surface "Vantage is throttling registration."
+		return fiber.StatusServiceUnavailable, "vantage_rate_limited"
 	case errors.Is(err, federation.ErrBundleValidation):
 		return fiber.StatusBadRequest, "bundle_validation_failed"
 	case errors.Is(err, federation.ErrTailscaleJoinFailed):

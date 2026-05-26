@@ -10,14 +10,38 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"vaporrmm/server/internal/db"
 	"vaporrmm/server/internal/federation"
 
 	"github.com/gofiber/fiber/v2"
 )
+
+// setupHandlerDB initialises a per-test database so the bootstrap handler's
+// fire-and-forget events.AuditLog goroutine has a live db.DB (mirrors the
+// pattern in branding_test.go / tailscale_test.go).
+func setupHandlerDB(t *testing.T) {
+	t.Helper()
+	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	if os.Getenv("DATABASE_URL") == "" {
+		os.Setenv("DATABASE_PATH", t.TempDir()+"/federation_handler.db")
+	}
+	if err := db.Init(); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	if err := db.ResetForTests(); err != nil {
+		t.Fatalf("db reset: %v", err)
+	}
+	t.Cleanup(func() {
+		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
+			db.DB.Close()
+		}
+	})
+}
 
 // validBundleJSON returns a structurally valid enrollment bundle as JSON
 // (passes federation.ValidateBundle), so handler tests reach the bootstrap
@@ -61,6 +85,7 @@ func TestBootstrapErrStatus(t *testing.T) {
 		{"enrollment invalid", federation.ErrEnrollmentInvalid, fiber.StatusUnauthorized, "enrollment_invalid"},
 		{"enrollment consumed", federation.ErrEnrollmentConsumed, fiber.StatusConflict, "enrollment_consumed"},
 		{"version too old", federation.ErrVersionTooOld, fiber.StatusUpgradeRequired, "edge_version_below_minimum"},
+		{"rate limited", federation.ErrRateLimited, fiber.StatusServiceUnavailable, "vantage_rate_limited"},
 		{"bundle validation", fmt.Errorf("bootstrap: %w", federation.ErrBundleValidation), fiber.StatusBadRequest, "bundle_validation_failed"},
 		{"tailscale join", fmt.Errorf("bootstrap: %w", federation.ErrTailscaleJoinFailed), fiber.StatusServiceUnavailable, "tailscale_join_failed"},
 		{"token persist", fmt.Errorf("bootstrap: %w", federation.ErrTokenPersistFailed), fiber.StatusInternalServerError, "token_persist_failed"},
@@ -81,6 +106,7 @@ func TestBootstrapErrStatus(t *testing.T) {
 // UserContext is already cancelled (client disconnected), bootstrap gets a
 // live context carrying the 5-minute bound (codex round-2 #3).
 func TestBootstrapHandler_DetachesFromRequestContext(t *testing.T) {
+	setupHandlerDB(t)
 	orig := federationBootstrap
 	t.Cleanup(func() { federationBootstrap = orig })
 
@@ -122,5 +148,40 @@ func TestBootstrapHandler_DetachesFromRequestContext(t *testing.T) {
 	}
 	if !res.deadlineOK || time.Until(res.deadline) < 4*time.Minute {
 		t.Errorf("bootstrap context should carry the detached ~5m deadline; ok=%v until=%v", res.deadlineOK, time.Until(res.deadline))
+	}
+}
+
+// TestBootstrapHandler_RateLimitSetsRetryAfter verifies a register throttle
+// surfaces as 503 + Retry-After + a machine code, not a 500 (codex round-2 #2).
+func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
+	setupHandlerDB(t)
+	orig := federationBootstrap
+	t.Cleanup(func() { federationBootstrap = orig })
+	federationBootstrap = func(ctx context.Context, b federation.EnrollmentBundle, ver string) error {
+		return fmt.Errorf("federation bootstrap: register: %w", &federation.RateLimitedError{RetryAfter: 30 * time.Second})
+	}
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}))
+
+	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503", resp.StatusCode)
+	}
+	if ra := resp.Header.Get("Retry-After"); ra != "30" {
+		t.Errorf("Retry-After = %q, want \"30\"", ra)
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if body.Code != "vantage_rate_limited" {
+		t.Errorf("code = %q, want vantage_rate_limited", body.Code)
 	}
 }
