@@ -109,6 +109,18 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	resp, err := r.client.Poll(ctx)
 	if err != nil {
 		r.recordError(err)
+		// Honor the server's backoff signal: a 429 carries Retry-After,
+		// which we wait out instead of hammering Vantage at the base
+		// interval and prolonging the disconnection (codex round-1 #5).
+		var rl *RateLimitedError
+		if errors.As(err, &rl) {
+			backoff := rl.RetryAfter
+			if backoff <= 0 {
+				backoff = r.interval
+			}
+			slog.Info("federation poll: rate limited by vantage; honoring Retry-After", "retry_after", backoff)
+			return backoff
+		}
 		switch {
 		case errors.Is(err, ErrVantageUnreachable):
 			// Expected and routine — Vantage outages must not spam logs.

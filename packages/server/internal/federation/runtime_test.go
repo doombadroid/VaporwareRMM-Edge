@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,6 +121,48 @@ func TestRuntime_DoubleStartIsNoOp(t *testing.T) {
 	defer rt.Stop()
 	if !waitFor(t, time.Second, func() bool { return atomic.LoadInt64(&n) >= 1 }) {
 		t.Fatal("runtime did not poll")
+	}
+}
+
+func TestRuntime_HonorsRetryAfter(t *testing.T) {
+	var mu sync.Mutex
+	var times []time.Time
+	first := true
+	h := func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		times = append(times, time.Now())
+		rl := first
+		first = false
+		mu.Unlock()
+		if rl {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"rate limited","code":429}`))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
+			"commands":                  []any{},
+			"new_edge_token":            nil,
+			"next_poll_after_seconds":   0,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	c, _ := runtimeClient(t, h)
+	rt := NewRuntime(c, 20*time.Millisecond) // base interval far below Retry-After
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 4*time.Second, func() bool { mu.Lock(); defer mu.Unlock(); return len(times) >= 2 }) {
+		t.Fatal("expected at least 2 polls")
+	}
+	mu.Lock()
+	gap := times[1].Sub(times[0])
+	mu.Unlock()
+	// Without honoring Retry-After the second poll would land ~20ms later.
+	if gap < 900*time.Millisecond {
+		t.Errorf("Retry-After not honored: gap between poll 1 and 2 = %v, want >= ~1s", gap)
 	}
 }
 
