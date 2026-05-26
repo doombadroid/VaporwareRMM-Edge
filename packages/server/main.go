@@ -421,6 +421,9 @@ func main() {
 	handlers.RegisterAdminRoutes(api)
 	handlers.RegisterTailscaleRoutes(api)
 
+	// Federation (F3, #22): super_admin-only pairing endpoints.
+	handlers.RegisterFederationRoutes(api, cfg)
+
 	// Ticket routes
 	handlers.RegisterTicketRoutes(api, cfg)
 
