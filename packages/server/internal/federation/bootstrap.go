@@ -3,7 +3,9 @@ package federation
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -374,10 +376,22 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		var tpe *TokenPersistError
 		if errors.As(err, &tpe) {
 			// Near-impossible (fresh filesystem write failure). Vantage
-			// issued the token; we could not persist it. Log it so the
-			// operator can recover; the Edge will 401 next request.
-			slog.Error("federation bootstrap: edge token issued but could NOT be persisted — manual recovery needed",
-				"floating_token", tpe.NewToken, "error", tpe.Err)
+			// issued the token; the Edge could not persist it. Log a
+			// REDACTED identifier — never the plaintext, which a log reader
+			// could replay as Edge bearer auth (codex round-3 #1). The
+			// token_prefix aids visual scanning and token_hash gives a
+			// stable cross-reference; neither is usable as a credential.
+			sum := sha256.Sum256([]byte(tpe.NewToken))
+			prefix := tpe.NewToken
+			if len(prefix) > 8 {
+				prefix = prefix[:8]
+			}
+			slog.Error("federation bootstrap: edge token issued but could NOT be persisted; manual recovery may be needed",
+				"token_prefix", prefix,
+				"token_hash", hex.EncodeToString(sum[:])[:16],
+				"expires_at", tpe.ExpiresAt,
+				"remediation", "revoke and reissue the enrollment at Vantage; the floating token is intentionally redacted and unrecoverable from logs",
+				"error", tpe.Err)
 			return fmt.Errorf("federation bootstrap: token persist failed after registration: %w", err)
 		}
 		// Tailnet already joined; registration failed. Loud, no auto-leave.

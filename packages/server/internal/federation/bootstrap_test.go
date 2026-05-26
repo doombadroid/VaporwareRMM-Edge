@@ -1,17 +1,20 @@
 package federation
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -310,6 +313,39 @@ func TestBootstrap_ExpiredBundle_WrapsBundleValidation(t *testing.T) {
 	}
 	if started != nil {
 		t.Error("runtime started on an invalid bundle")
+	}
+}
+
+func TestBootstrap_TokenPersistFailure_DoesNotLogPlaintextToken(t *testing.T) {
+	const token = "vet_aBcDeFgHsecretsuffix999"
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id":               "e1",
+		"edge_token":            token,
+		"token_expires_at":      time.Now().Add(time.Hour).Unix(),
+		"poll_interval_seconds": 15,
+	})
+	store := &memTokenStore{setErr: errors.New("disk full")}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{id: "n", ip: "100.64.0.1"}, store, srv.Client(), &audited, &started)
+
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	if err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps); err == nil {
+		t.Fatal("expected a token-persist error")
+	}
+	logs := buf.String()
+	if !strings.Contains(logs, "vet_aBcD") {
+		t.Errorf("log should contain the 8-char token prefix for identification; got:\n%s", logs)
+	}
+	if strings.Contains(logs, "secretsuffix") {
+		t.Errorf("log LEAKED the plaintext token suffix:\n%s", logs)
+	}
+	if !strings.Contains(logs, "token_hash") {
+		t.Errorf("log should include a token_hash field; got:\n%s", logs)
 	}
 }
 
