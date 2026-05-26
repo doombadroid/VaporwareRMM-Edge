@@ -128,17 +128,27 @@ func (s *FileTokenStore) Clear() error {
 // loss. The ".new" temp is cleaned up if anything fails before the
 // rename.
 func atomicWriteFile(path string, data []byte) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	dir := filepath.Dir(path)
+	// Unique temp name so overlapping Set() calls never share a temp inode
+	// (codex round-1 #2): a fixed "<path>.new" let a second writer truncate
+	// or interleave the first writer's bytes, breaking the atomic-write
+	// guarantee. CreateTemp also creates with 0o600 on Unix.
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.new")
 	if err != nil {
-		return fmt.Errorf("federation token store: open tmp: %w", err)
+		return fmt.Errorf("federation token store: create temp: %w", err)
 	}
+	tmp := f.Name()
 	cleanup := true
 	defer func() {
 		if cleanup {
 			_ = os.Remove(tmp)
 		}
 	}()
+	// Explicit chmod for platforms where CreateTemp's default mode differs.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("federation token store: chmod temp: %w", err)
+	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("federation token store: write tmp: %w", err)

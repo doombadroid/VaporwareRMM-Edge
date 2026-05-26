@@ -2,9 +2,11 @@ package federation
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -110,6 +112,41 @@ func TestFileTokenStore_GetMissing_ReturnsErrNoToken(t *testing.T) {
 	s := tempStore(t)
 	if _, _, err := s.Get(); !errors.Is(err, ErrNoToken) {
 		t.Fatalf("want ErrNoToken on missing file, got %v", err)
+	}
+}
+
+func TestFileTokenStore_AtomicWrite_ConcurrentSetsNoInterference(t *testing.T) {
+	s := tempStore(t)
+	const n = 100
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = s.Set(fmt.Sprintf("vet_val_%03d", i), time.Now().Add(time.Hour))
+		}(i)
+	}
+	wg.Wait()
+
+	// The canonical file must hold exactly one well-formed value, never a
+	// truncated or byte-interleaved mix from two writers sharing a temp.
+	tok, _, err := s.Get()
+	if err != nil {
+		t.Fatalf("Get after %d concurrent Sets: %v", n, err)
+	}
+	if !strings.HasPrefix(tok, "vet_val_") || len(tok) != len("vet_val_000") {
+		t.Errorf("token looks interleaved/garbled: %q", tok)
+	}
+	// No leftover temp files — every writer's unique temp was either renamed
+	// away or cleaned up.
+	entries, err := os.ReadDir(filepath.Dir(s.path))
+	if err != nil {
+		t.Fatalf("readdir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".new") {
+			t.Errorf("leftover temp file after concurrent writes: %s", e.Name())
+		}
 	}
 }
 
