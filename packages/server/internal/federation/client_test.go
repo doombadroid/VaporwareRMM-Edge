@@ -1,0 +1,385 @@
+package federation
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// ---- in-memory fakes ----
+
+type memTokenStore struct {
+	mu        sync.Mutex
+	token     string
+	expiresAt time.Time
+	setCalls  int
+	setErr    error
+	getErr    error
+}
+
+func (m *memTokenStore) Get() (string, time.Time, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.token, m.expiresAt, m.getErr
+}
+func (m *memTokenStore) Set(token string, expiresAt time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.setErr != nil {
+		return m.setErr
+	}
+	m.token, m.expiresAt, m.setCalls = token, expiresAt, m.setCalls+1
+	return nil
+}
+func (m *memTokenStore) Clear() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.token, m.expiresAt = "", time.Time{}
+	return nil
+}
+func (m *memTokenStore) snapshot() (string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.token, m.setCalls
+}
+
+type memChainHead struct {
+	seq int64
+	sig string
+	err error
+}
+
+func (m *memChainHead) LatestChainHead() (int64, string, error) { return m.seq, m.sig, m.err }
+
+type checkpointCall struct {
+	seq    int64
+	sig    string
+	during string
+}
+
+type memCheckpoint struct {
+	mu    sync.Mutex
+	calls []checkpointCall
+	err   error
+}
+
+func (m *memCheckpoint) RecordVantageChainCheckpoint(seq int64, sig, during string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return m.err
+	}
+	m.calls = append(m.calls, checkpointCall{seq, sig, during})
+	return nil
+}
+func (m *memCheckpoint) snapshot() []checkpointCall {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]checkpointCall, len(m.calls))
+	copy(out, m.calls)
+	return out
+}
+
+func newTestClient(t *testing.T, h http.HandlerFunc, ts *memTokenStore, ch *memChainHead, cp *memCheckpoint) (*Client, *httptest.Server) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c := NewClient(Config{
+		VantageURL:  srv.URL,
+		EdgeVersion: "0.1.0",
+		HTTPClient:  srv.Client(),
+		TokenStore:  ts,
+		ChainHead:   ch,
+		Checkpoint:  cp,
+	})
+	return c, srv
+}
+
+// ---- Register ----
+
+func TestRegister_HappyPath_StoresToken(t *testing.T) {
+	ts := &memTokenStore{}
+	var gotPath, gotMethod string
+	var gotReq RegisterRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		// Unauth endpoint: no Authorization header expected.
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("register must not send Authorization header")
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"edge_id":               "edge-uuid-1",
+			"edge_token":            "vet_abc123",
+			"token_expires_at":      time.Now().Add(30 * 24 * time.Hour).Unix(),
+			"poll_interval_seconds": 15,
+		})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{}, &memCheckpoint{})
+
+	resp, err := c.Register(context.Background(), RegisterRequest{
+		EnrollmentToken: "vrt_enroll", EdgeVersion: "0.1.0",
+		EdgeHostname: "edge-acme-hq", TailnetIdentity: "node-x", TailnetIP: "100.64.0.5",
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if gotPath != "/api/edge/register" || gotMethod != http.MethodPost {
+		t.Errorf("path/method = %s %s", gotMethod, gotPath)
+	}
+	if gotReq.EnrollmentToken != "vrt_enroll" || gotReq.TailnetIP != "100.64.0.5" {
+		t.Errorf("request body not transmitted: %+v", gotReq)
+	}
+	if resp.EdgeToken != "vet_abc123" || resp.EdgeID != "edge-uuid-1" {
+		t.Errorf("response = %+v", resp)
+	}
+	if tok, calls := ts.snapshot(); tok != "vet_abc123" || calls != 1 {
+		t.Errorf("token not persisted atomically: token=%q setCalls=%d", tok, calls)
+	}
+}
+
+func TestRegister_401_EnrollmentInvalid(t *testing.T) {
+	c, _ := newTestClient(t, statusHandler(http.StatusUnauthorized, `{"error":"unknown enrollment token"}`),
+		&memTokenStore{}, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrEnrollmentInvalid) {
+		t.Fatalf("want ErrEnrollmentInvalid, got %v", err)
+	}
+}
+
+func TestRegister_409_EnrollmentConsumed(t *testing.T) {
+	c, _ := newTestClient(t, statusHandler(http.StatusConflict, `{"error":"enrollment token already consumed"}`),
+		&memTokenStore{}, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrEnrollmentConsumed) {
+		t.Fatalf("want ErrEnrollmentConsumed, got %v", err)
+	}
+}
+
+func TestRegister_426_VersionTooOld(t *testing.T) {
+	body := `{"error":"edge version below minimum required","code":"edge_version_below_minimum","required_min_version":"0.2.0","current_version":"0.1.0"}`
+	c, _ := newTestClient(t, statusHandler(http.StatusUpgradeRequired, body),
+		&memTokenStore{}, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrVersionTooOld) {
+		t.Fatalf("want ErrVersionTooOld, got %v", err)
+	}
+	var vre *VersionRefusedError
+	if !errors.As(err, &vre) || vre.RequiredMinVersion != "0.2.0" || vre.CurrentVersion != "0.1.0" {
+		t.Fatalf("version fields not surfaced: %v", err)
+	}
+}
+
+func TestRegister_429_RateLimited(t *testing.T) {
+	h := func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "12")
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded", "code": 429})
+	}
+	c, _ := newTestClient(t, h, &memTokenStore{}, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrRateLimited) {
+		t.Fatalf("want ErrRateLimited, got %v", err)
+	}
+	var rle *RateLimitedError
+	if !errors.As(err, &rle) || rle.RetryAfter != 12*time.Second {
+		t.Fatalf("Retry-After not parsed: %v", err)
+	}
+}
+
+// ---- Poll ----
+
+func TestPoll_HappyPath_NoRotation(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(20 * 24 * time.Hour)}
+	ch := &memChainHead{seq: 12345, sig: "edgesig"}
+	cp := &memCheckpoint{}
+	var gotAuth string
+	var gotReq PollRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
+			"commands":                  []any{},
+			"new_edge_token":            nil,
+			"next_poll_after_seconds":   15,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	c, _ := newTestClient(t, h, ts, ch, cp)
+
+	resp, err := c.Poll(context.Background())
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if gotAuth != "bearer vet_live" {
+		t.Errorf("Authorization header = %q, want lowercase 'bearer vet_live'", gotAuth)
+	}
+	if gotReq.AuditChainHead.Seq != 12345 || gotReq.AuditChainHead.Signature != "edgesig" {
+		t.Errorf("edge chain head not sent: %+v", gotReq.AuditChainHead)
+	}
+	if resp.AuditChainHead.Seq != 678 || resp.NextPollAfterSeconds != 15 {
+		t.Errorf("response = %+v", resp)
+	}
+	if _, calls := ts.snapshot(); calls != 0 {
+		t.Errorf("no rotation expected, but TokenStore.Set called %d times", calls)
+	}
+	calls := cp.snapshot()
+	if len(calls) != 1 || calls[0].seq != 678 || calls[0].sig != "vansig" || calls[0].during != "poll" {
+		t.Errorf("vantage chain head not recorded: %+v", calls)
+	}
+}
+
+func TestPoll_WithRotation_PersistsAtomically(t *testing.T) {
+	ts := &memTokenStore{token: "vet_old", expiresAt: time.Now().Add(3 * 24 * time.Hour)}
+	cp := &memCheckpoint{}
+	newExp := time.Now().Add(30 * 24 * time.Hour).Unix()
+	h := func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 679, "signature": "vansig2"},
+			"commands":                  []any{},
+			"new_edge_token":            "vet_rotated",
+			"new_token_expires_at":      newExp,
+			"next_poll_after_seconds":   15,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "s"}, cp)
+
+	resp, err := c.Poll(context.Background())
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if resp.NewEdgeToken != "vet_rotated" {
+		t.Errorf("resp.NewEdgeToken = %q", resp.NewEdgeToken)
+	}
+	if tok, calls := ts.snapshot(); tok != "vet_rotated" || calls != 1 {
+		t.Errorf("rotated token not persisted: token=%q setCalls=%d", tok, calls)
+	}
+	if calls := cp.snapshot(); len(calls) != 1 || calls[0].seq != 679 {
+		t.Errorf("checkpoint not recorded on rotation poll: %+v", calls)
+	}
+}
+
+func TestPoll_RotationPersistFailure_ReturnsFloatingToken(t *testing.T) {
+	ts := &memTokenStore{token: "vet_old", expiresAt: time.Now().Add(3 * 24 * time.Hour), setErr: errors.New("disk full")}
+	h := func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
+			"commands":                  []any{},
+			"new_edge_token":            "vet_rotated_lost",
+			"new_token_expires_at":      time.Now().Add(30 * 24 * time.Hour).Unix(),
+			"next_poll_after_seconds":   15,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "s"}, &memCheckpoint{})
+	_, err := c.Poll(context.Background())
+	var tpe *TokenPersistError
+	if !errors.As(err, &tpe) || tpe.NewToken != "vet_rotated_lost" {
+		t.Fatalf("want *TokenPersistError carrying floating token, got %v", err)
+	}
+}
+
+func TestPoll_401_TokenConcurrentlyRotated(t *testing.T) {
+	ts := &memTokenStore{token: "vet_stale", expiresAt: time.Now().Add(time.Hour)}
+	body := `{"error":"token has been rotated concurrently","code":"token_concurrently_rotated"}`
+	c, _ := newTestClient(t, statusHandler(http.StatusUnauthorized, body), ts, &memChainHead{seq: 1, sig: "s"}, &memCheckpoint{})
+	_, err := c.Poll(context.Background())
+	if !errors.Is(err, ErrTokenRotatedConcurrently) {
+		t.Fatalf("want ErrTokenRotatedConcurrently, got %v", err)
+	}
+}
+
+func TestPoll_401_GenericExpired(t *testing.T) {
+	ts := &memTokenStore{token: "vet_exp", expiresAt: time.Now().Add(time.Hour)}
+	body := `{"error":"edge token expired","code":401}`
+	c, _ := newTestClient(t, statusHandler(http.StatusUnauthorized, body), ts, &memChainHead{seq: 1, sig: "s"}, &memCheckpoint{})
+	_, err := c.Poll(context.Background())
+	if !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("want ErrTokenExpired, got %v", err)
+	}
+}
+
+func TestPoll_NetworkError_Unreachable(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	srv := httptest.NewServer(statusHandler(http.StatusOK, `{}`))
+	c := NewClient(Config{
+		VantageURL: srv.URL, EdgeVersion: "0.1.0", HTTPClient: srv.Client(),
+		TokenStore: ts, ChainHead: &memChainHead{seq: 1, sig: "s"}, Checkpoint: &memCheckpoint{},
+	})
+	srv.Close() // now unreachable
+	_, err := c.Poll(context.Background())
+	if !errors.Is(err, ErrVantageUnreachable) {
+		t.Fatalf("want ErrVantageUnreachable, got %v", err)
+	}
+}
+
+// ---- PushEvents ----
+
+func TestPushEvents_HappyPath(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	var gotAuth string
+	var gotReq EventsRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		writeJSON(w, http.StatusOK, map[string]any{"accepted": 2, "rejected": []any{}})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 9, sig: "edgesig"}, &memCheckpoint{})
+
+	resp, err := c.PushEvents(context.Background(), []Event{
+		{CorrelationID: "c1", Type: "heartbeat", OccurredAt: 1, Payload: json.RawMessage(`{}`)},
+		{CorrelationID: "c2", Type: "alert", OccurredAt: 2, Payload: json.RawMessage(`{}`)},
+	})
+	if err != nil {
+		t.Fatalf("PushEvents: %v", err)
+	}
+	if resp.Accepted != 2 {
+		t.Errorf("accepted = %d, want 2", resp.Accepted)
+	}
+	if gotAuth != "bearer vet_live" {
+		t.Errorf("Authorization = %q, want lowercase bearer", gotAuth)
+	}
+	if len(gotReq.Events) != 2 || gotReq.AuditChainHead.Seq != 9 {
+		t.Errorf("events/chain head not sent: %+v", gotReq)
+	}
+}
+
+func TestPushEvents_BatchTooLarge_ServerRejects(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	c, _ := newTestClient(t, statusHandler(http.StatusBadRequest, `{"error":"batch size 101 exceeds max 100"}`),
+		ts, &memChainHead{seq: 1, sig: "s"}, &memCheckpoint{})
+	big := make([]Event, 101)
+	for i := range big {
+		big[i] = Event{CorrelationID: "c", Type: "heartbeat", Payload: json.RawMessage(`{}`)}
+	}
+	_, err := c.PushEvents(context.Background(), big)
+	if err == nil || !strings.Contains(err.Error(), "400") {
+		t.Fatalf("want surfaced 400 error, got %v", err)
+	}
+}
+
+// ---- helpers ----
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func statusHandler(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
