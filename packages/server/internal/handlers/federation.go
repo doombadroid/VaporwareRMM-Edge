@@ -44,9 +44,23 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 	})
 
 	// Consume the bundle and pair: join tailnet, register, persist token,
-	// start the poll loop. Long-running (network + tailnet join), so a
-	// generous timeout.
-	fed.Post("/bootstrap", func(c *fiber.Ctx) error {
+	// start the poll loop.
+	fed.Post("/bootstrap", bootstrapHandlerFunc(cfg))
+
+	// Full federation status for the Settings → Federation page.
+	fed.Get("/status", func(c *fiber.Ctx) error {
+		return c.JSON(federation.CurrentStatus())
+	})
+}
+
+// federationBootstrap is the bootstrap entry point as a package var so
+// tests can substitute a stub.
+var federationBootstrap = federation.Bootstrap
+
+// bootstrapHandlerFunc handles POST /federation/bootstrap: consume the
+// bundle and pair (join tailnet, register, persist token, start poll loop).
+func bootstrapHandlerFunc(cfg Config) fiber.Handler {
+	return func(c *fiber.Ctx) error {
 		var bundle federation.EnrollmentBundle
 		if err := c.BodyParser(&bundle); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid bundle JSON"})
@@ -56,21 +70,24 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
 		userID, _ := c.Locals("user_id").(string)
-		ctx, cancel := context.WithTimeout(c.UserContext(), 90*time.Second)
+		// Detach from the request context: the operator's browser
+		// disconnecting mid-pair must NOT abort an in-flight bootstrap.
+		// Vantage may consume the single-use enrollment token at any moment
+		// after Register starts, so an aborted bootstrap can strand the
+		// operator with a consumed token and a half-paired Edge (codex
+		// round-2 #3). 5 min is a hard upper bound (worst case: slow tailnet
+		// join + registration round-trip); bootstrap typically finishes in
+		// well under 30s while the operator waits on the wizard.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		if err := federation.Bootstrap(ctx, bundle, cfg.BuildVersion); err != nil {
+		if err := federationBootstrap(ctx, bundle, cfg.BuildVersion); err != nil {
 			status, code := bootstrapErrStatus(err)
 			events.AuditLog(userID, "federation.pair_failed", "federation", bundle.TenantID, err.Error(), c.IP())
 			return c.Status(status).JSON(fiber.Map{"error": err.Error(), "code": code})
 		}
 		events.AuditLog(userID, "federation.pair", "federation", bundle.TenantID, "paired with "+bundle.VantageURL, c.IP())
 		return c.JSON(fiber.Map{"ok": true, "vantage_url": bundle.VantageURL})
-	})
-
-	// Full federation status for the Settings → Federation page.
-	fed.Get("/status", func(c *fiber.Ctx) error {
-		return c.JSON(federation.CurrentStatus())
-	})
+	}
 }
 
 // bootstrapErrStatus maps a Bootstrap failure to an HTTP status + machine
