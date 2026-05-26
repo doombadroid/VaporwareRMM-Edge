@@ -101,3 +101,6 @@ temp/
 # Generated files
 generated/
 *.tsbuildinfo
+
+# Turbo build cache (local only)
+.turbo/
