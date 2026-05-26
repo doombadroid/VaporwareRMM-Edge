@@ -29,12 +29,12 @@ type Runtime struct {
 	wg      sync.WaitGroup
 	running bool
 
-	statusMu    sync.RWMutex
-	connected   bool
-	lastSync    time.Time
-	lastErr     error
-	lastErrAt   time.Time
-	pollCount   int
+	statusMu  sync.RWMutex
+	connected bool
+	lastSync  time.Time
+	lastErr   error
+	lastErrAt time.Time
+	pollCount int
 
 	// onPollComplete, when non-nil, fires after each poll cycle finishes
 	// (success or failure). Test-only synchronisation hook.

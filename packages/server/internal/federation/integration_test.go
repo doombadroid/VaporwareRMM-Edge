@@ -157,12 +157,12 @@ func (m *mockVantage) events(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": n, "rejected": []any{}})
 }
 
-func (m *mockVantage) polls() int      { m.mu.Lock(); defer m.mu.Unlock(); return m.pollCount }
-func (m *mockVantage) events_() int    { m.mu.Lock(); defer m.mu.Unlock(); return m.eventsCount }
-func (m *mockVantage) lastToken() string { m.mu.Lock(); defer m.mu.Unlock(); return m.lastPollToken }
-func (m *mockVantage) lastSeq() int64  { m.mu.Lock(); defer m.mu.Unlock(); return m.lastPollSeq }
+func (m *mockVantage) polls() int           { m.mu.Lock(); defer m.mu.Unlock(); return m.pollCount }
+func (m *mockVantage) events_() int         { m.mu.Lock(); defer m.mu.Unlock(); return m.eventsCount }
+func (m *mockVantage) lastToken() string    { m.mu.Lock(); defer m.mu.Unlock(); return m.lastPollToken }
+func (m *mockVantage) lastSeq() int64       { m.mu.Lock(); defer m.mu.Unlock(); return m.lastPollSeq }
 func (m *mockVantage) setRotate(tok string) { m.mu.Lock(); m.rotateTo = tok; m.mu.Unlock() }
-func (m *mockVantage) setRefuse(v bool)      { m.mu.Lock(); m.refuse426 = v; m.mu.Unlock() }
+func (m *mockVantage) setRefuse(v bool)     { m.mu.Lock(); m.refuse426 = v; m.mu.Unlock() }
 
 // TestFederation_F3_FullFlow drives the Edge federation client through the
 // whole F3 lifecycle against a mock Vantage and a real audit-chain DB:
