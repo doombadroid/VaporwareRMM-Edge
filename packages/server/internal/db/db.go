@@ -1274,16 +1274,16 @@ func RunMigrations(dialect string) error {
 			// verification read (Q9 v1.1 CLI, deferred).
 			SQL: `CREATE TABLE IF NOT EXISTS vantage_audit_checkpoints (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				chain_seq BIGINT NOT NULL,
-				signature TEXT NOT NULL,
+				chain_seq BIGINT NOT NULL CHECK (chain_seq > 0),
+				signature TEXT NOT NULL CHECK (signature <> ''),
 				recorded_at BIGINT NOT NULL,
 				recorded_during TEXT
 			);
 			CREATE INDEX IF NOT EXISTS idx_vantage_checkpoints_recorded_at ON vantage_audit_checkpoints(recorded_at);`,
 			PostgresSQL: `CREATE TABLE IF NOT EXISTS vantage_audit_checkpoints (
 				id BIGSERIAL PRIMARY KEY,
-				chain_seq BIGINT NOT NULL,
-				signature TEXT NOT NULL,
+				chain_seq BIGINT NOT NULL CHECK (chain_seq > 0),
+				signature TEXT NOT NULL CHECK (signature <> ''),
 				recorded_at BIGINT NOT NULL,
 				recorded_during TEXT
 			);

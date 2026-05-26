@@ -99,3 +99,23 @@ func TestRecordVantageChainCheckpoint_AppendOnlyAllowsRepeat(t *testing.T) {
 		t.Errorf("rows = %d, want 3 (append-only allows repeat observations)", n)
 	}
 }
+
+// Schema-layer guarantee (F3 audit phase 1): the table rejects
+// chain_seq <= 0 and empty signature independently of the Go-level
+// validation in RecordVantageChainCheckpoint, so a future code path that
+// skips that helper can't corrupt the attestation log.
+func TestVantageCheckpoints_SchemaRejectsInvalid(t *testing.T) {
+	setupTestDB(t)
+	if _, err := db.DB.Exec(
+		`INSERT INTO vantage_audit_checkpoints (chain_seq, signature, recorded_at) VALUES (?, ?, ?)`,
+		0, "sig", 1,
+	); err == nil {
+		t.Error("schema accepted chain_seq=0; CHECK (chain_seq > 0) missing")
+	}
+	if _, err := db.DB.Exec(
+		`INSERT INTO vantage_audit_checkpoints (chain_seq, signature, recorded_at) VALUES (?, ?, ?)`,
+		5, "", 1,
+	); err == nil {
+		t.Error("schema accepted empty signature; CHECK (signature <> '') missing")
+	}
+}
