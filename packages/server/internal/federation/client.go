@@ -237,7 +237,7 @@ type TokenPersistError struct {
 func (e *TokenPersistError) Error() string {
 	return "federation: failed to persist edge token: " + e.Err.Error()
 }
-func (e *TokenPersistError) Unwrap() error { return e.Err }
+func (e *TokenPersistError) Unwrap() error        { return e.Err }
 func (e *TokenPersistError) Is(target error) bool { return target == ErrTokenPersistFailed }
 
 // ---- Client ----
