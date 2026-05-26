@@ -113,14 +113,26 @@ func (s *FileTokenStore) Get() (string, time.Time, error) {
 	return plain, time.Unix(env.ExpiresAt, 0), nil
 }
 
-// Clear removes the token file (F6 unpair). An absent file is not an
-// error. Any stale ".new" left by an interrupted Set is also removed.
+// Clear removes the token file and every temp sibling left by an
+// interrupted atomic write (F6 unpair). atomicWriteFile uses os.CreateTemp,
+// which produces randomly-named "<path>.<rand>.new" files, so a fixed
+// "<path>.new" no longer matches — glob the pattern instead (codex
+// round-3 #2). An absent file is not an error.
 func (s *FileTokenStore) Clear() error {
+	var errs []error
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("federation token store: remove: %w", err)
+		errs = append(errs, fmt.Errorf("remove canonical: %w", err))
 	}
-	_ = os.Remove(s.path + ".new")
-	return nil
+	matches, err := filepath.Glob(s.path + ".*.new")
+	if err != nil {
+		errs = append(errs, fmt.Errorf("glob temp siblings: %w", err))
+	}
+	for _, m := range matches {
+		if err := os.Remove(m); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("remove %s: %w", m, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // atomicWriteFile writes data to <path>.new, fsyncs it, renames it over

@@ -150,6 +150,30 @@ func TestFileTokenStore_AtomicWrite_ConcurrentSetsNoInterference(t *testing.T) {
 	}
 }
 
+func TestFileTokenStore_Clear_RemovesAllTempSiblings(t *testing.T) {
+	dir := t.TempDir()
+	s := NewFileTokenStore(filepath.Join(dir, "token.json"))
+	// Simulate interrupted writes: randomly-named temp siblings (the
+	// os.CreateTemp pattern) plus the canonical file.
+	for _, name := range []string{"token.json.abc123.new", "token.json.def456.new", "token.json"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "token.json") {
+			t.Errorf("expected all token files removed, found leftover: %s", e.Name())
+		}
+	}
+}
+
 func TestFileTokenStore_CorruptFile(t *testing.T) {
 	s := tempStore(t)
 	if err := os.WriteFile(s.path, []byte("{not valid json"), 0o600); err != nil {
