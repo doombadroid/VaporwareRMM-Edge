@@ -1,0 +1,199 @@
+package federation
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"sync"
+	"time"
+)
+
+// DefaultPollInterval is the federation poll cadence (#22 Q1) when the
+// caller does not override it and the server has not throttled via
+// next_poll_after_seconds.
+const DefaultPollInterval = 15 * time.Second
+
+// Runtime owns the long-running poll loop for a federated Edge. It polls
+// Vantage on a schedule, tolerates outages without disrupting local
+// endpoint management (#22 Q7), and exposes connection status for the
+// settings page.
+//
+// Single-process by design (#22 Q10): status lives in process memory.
+type Runtime struct {
+	client   *Client
+	interval time.Duration
+
+	startMu sync.Mutex
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
+	running bool
+
+	statusMu    sync.RWMutex
+	connected   bool
+	lastSync    time.Time
+	lastErr     error
+	lastErrAt   time.Time
+	pollCount   int
+
+	// onPollComplete, when non-nil, fires after each poll cycle finishes
+	// (success or failure). Test-only synchronisation hook.
+	onPollComplete func()
+}
+
+// NewRuntime builds a Runtime. A non-positive interval uses
+// DefaultPollInterval.
+func NewRuntime(client *Client, interval time.Duration) *Runtime {
+	if interval <= 0 {
+		interval = DefaultPollInterval
+	}
+	return &Runtime{client: client, interval: interval}
+}
+
+// Start launches the poll goroutine. Calling Start on an already-running
+// runtime is a no-op.
+func (r *Runtime) Start(ctx context.Context) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	if r.running {
+		return
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	r.cancel = cancel
+	r.running = true
+	r.wg.Add(1)
+	go r.run(cctx)
+}
+
+// Stop cancels the poll goroutine and waits for it to exit. Safe to call
+// when not running.
+func (r *Runtime) Stop() {
+	r.startMu.Lock()
+	if !r.running {
+		r.startMu.Unlock()
+		return
+	}
+	r.cancel()
+	r.running = false
+	r.startMu.Unlock()
+	r.wg.Wait()
+}
+
+func (r *Runtime) run(ctx context.Context) {
+	defer r.wg.Done()
+	timer := time.NewTimer(r.interval)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		next := r.pollOnce(ctx)
+		if next <= 0 {
+			next = r.interval
+		}
+		timer.Reset(next)
+		if r.onPollComplete != nil {
+			r.onPollComplete()
+		}
+	}
+}
+
+// pollOnce performs one poll and returns the duration to wait before the
+// next one. Errors never propagate out: a federated Edge keeps managing
+// endpoints while Vantage is unreachable (#22 Q7), so the loop logs and
+// retries at the base interval (no aggressive backoff — we want fast
+// recovery when Vantage returns).
+func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
+	resp, err := r.client.Poll(ctx)
+	if err != nil {
+		r.recordError(err)
+		switch {
+		case errors.Is(err, ErrVantageUnreachable):
+			// Expected and routine — Vantage outages must not spam logs.
+			slog.Info("federation poll: vantage unreachable; operating standalone", "error", err)
+		case errors.Is(err, ErrTokenExpired), errors.Is(err, ErrTokenRotatedConcurrently):
+			// Not routine: federation is broken until the operator
+			// re-pairs with a fresh enrollment bundle.
+			slog.Warn("federation poll: token rejected; re-pair this Edge with a fresh enrollment bundle", "error", err)
+		case errors.Is(err, ErrVersionTooOld):
+			slog.Warn("federation poll: this Edge version is below Vantage's minimum; upgrade required", "error", err)
+		default:
+			slog.Info("federation poll failed; will retry", "error", err)
+		}
+		return r.interval
+	}
+	r.recordSuccess()
+
+	// Vantage's chain head is already recorded by Client.Poll. Commands
+	// are an F4 concern; for F3 we log and discard so the wire shape is
+	// exercised without delivering anything to endpoints.
+	if cmds := commandCount(resp.Commands); cmds > 0 {
+		slog.Info("federation poll: received commands (delivery lands in F4)", "count", cmds)
+	}
+
+	return time.Duration(resp.NextPollAfterSeconds) * time.Second
+}
+
+// commandCount returns the number of commands in a poll response's
+// commands array, tolerating null/empty/malformed input.
+func commandCount(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var cmds []json.RawMessage
+	if err := json.Unmarshal(raw, &cmds); err != nil {
+		return 0
+	}
+	return len(cmds)
+}
+
+// SendEvent pushes a single event to Vantage out-of-band. F4 uses this to
+// flow command results back. Errors are returned to the caller (unlike
+// the poll loop, this is an explicit, caller-driven action).
+func (r *Runtime) SendEvent(ctx context.Context, e Event) error {
+	_, err := r.client.PushEvents(ctx, []Event{e})
+	return err
+}
+
+func (r *Runtime) recordSuccess() {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	r.connected = true
+	r.lastSync = time.Now()
+	r.lastErr = nil
+	r.pollCount++
+}
+
+func (r *Runtime) recordError(err error) {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	r.connected = false
+	r.lastErr = err
+	r.lastErrAt = time.Now()
+	r.pollCount++
+}
+
+// IsConnected reports whether the most recent poll succeeded.
+func (r *Runtime) IsConnected() bool {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.connected
+}
+
+// LastSuccessfulSync returns the time of the most recent successful poll
+// (zero time if never).
+func (r *Runtime) LastSuccessfulSync() time.Time {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.lastSync
+}
+
+// LastError returns the most recent poll error and when it occurred.
+// Returns (nil, zero) when the last poll succeeded or none has run.
+func (r *Runtime) LastError() (error, time.Time) {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.lastErr, r.lastErrAt
+}

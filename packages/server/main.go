@@ -24,6 +24,7 @@ import (
 	"vaporrmm/server/internal/auth"
 	"vaporrmm/server/internal/db"
 	"vaporrmm/server/internal/events"
+	"vaporrmm/server/internal/federation"
 	"vaporrmm/server/internal/handlers"
 	"vaporrmm/server/internal/metrics"
 	"vaporrmm/server/internal/middleware"
@@ -211,6 +212,12 @@ func main() {
 	// Stage 3: rollback orchestrator polls every 30s for action-tier
 	// outcomes. No-op if the AI tab is hidden (no capabilities at act_low+).
 	capabilities.StartRollbackOrchestrator(aiCtx)
+
+	// Federation (F3, #22): if this Edge is paired with a Vantage (a
+	// federation token is persisted), start the poll loop. Standalone
+	// Edges skip this entirely and keep managing endpoints directly —
+	// unchanged behaviour. The loop tolerates Vantage outages (#22 Q7).
+	federation.MaybeStart(buildVersion)
 
 	app := fiber.New(fiber.Config{
 		BodyLimit:             defaultBodyLimit,
@@ -684,6 +691,7 @@ func main() {
 		<-quit
 		slog.Info("shutting down server...")
 		close(offlineDone)
+		federation.Stop()
 		if err := app.Shutdown(); err != nil {
 			slog.Error("server shutdown error", "error", err)
 		}
