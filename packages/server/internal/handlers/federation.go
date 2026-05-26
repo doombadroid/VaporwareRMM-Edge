@@ -59,8 +59,9 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 		ctx, cancel := context.WithTimeout(c.UserContext(), 90*time.Second)
 		defer cancel()
 		if err := federation.Bootstrap(ctx, bundle, cfg.BuildVersion); err != nil {
+			status, code := bootstrapErrStatus(err)
 			events.AuditLog(userID, "federation.pair_failed", "federation", bundle.TenantID, err.Error(), c.IP())
-			return c.Status(bootstrapErrStatus(err)).JSON(fiber.Map{"error": err.Error()})
+			return c.Status(status).JSON(fiber.Map{"error": err.Error(), "code": code})
 		}
 		events.AuditLog(userID, "federation.pair", "federation", bundle.TenantID, "paired with "+bundle.VantageURL, c.IP())
 		return c.JSON(fiber.Map{"ok": true, "vantage_url": bundle.VantageURL})
@@ -72,17 +73,25 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 	})
 }
 
-// bootstrapErrStatus maps a Bootstrap failure to an HTTP status so the
-// wizard can show a precise message.
-func bootstrapErrStatus(err error) int {
+// bootstrapErrStatus maps a Bootstrap failure to an HTTP status + machine
+// code so the wizard can show a precise message. Every recoverable or
+// client-correctable error gets a 4xx; only genuinely unexpected failures
+// fall through to 500 (codex round-1 #4).
+func bootstrapErrStatus(err error) (int, string) {
 	switch {
 	case errors.Is(err, federation.ErrEnrollmentInvalid):
-		return fiber.StatusUnauthorized
+		return fiber.StatusUnauthorized, "enrollment_invalid"
 	case errors.Is(err, federation.ErrEnrollmentConsumed):
-		return fiber.StatusConflict
+		return fiber.StatusConflict, "enrollment_consumed"
 	case errors.Is(err, federation.ErrVersionTooOld):
-		return fiber.StatusUpgradeRequired
+		return fiber.StatusUpgradeRequired, "edge_version_below_minimum"
+	case errors.Is(err, federation.ErrBundleValidation):
+		return fiber.StatusBadRequest, "bundle_validation_failed"
+	case errors.Is(err, federation.ErrTailscaleJoinFailed):
+		return fiber.StatusServiceUnavailable, "tailscale_join_failed"
+	case errors.Is(err, federation.ErrTokenPersistFailed):
+		return fiber.StatusInternalServerError, "token_persist_failed"
 	default:
-		return fiber.StatusInternalServerError
+		return fiber.StatusInternalServerError, "internal_error"
 	}
 }

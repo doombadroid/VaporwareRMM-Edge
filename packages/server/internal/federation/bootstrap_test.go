@@ -272,6 +272,21 @@ func TestBootstrap_ConfigPersistFails_TokenCleared(t *testing.T) {
 	}
 }
 
+func TestBootstrap_ExpiredBundle_WrapsBundleValidation(t *testing.T) {
+	b := testBundle("https://vantage.example.ts.net", testEd25519PEM(t))
+	b.ExpiresAt = time.Now().Add(-time.Hour).Unix()
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{}, &memTokenStore{}, nil, &audited, &started)
+	err := bootstrapWith(context.Background(), b, deps)
+	if !errors.Is(err, ErrBundleValidation) {
+		t.Fatalf("want ErrBundleValidation, got %v", err)
+	}
+	if started != nil {
+		t.Error("runtime started on an invalid bundle")
+	}
+}
+
 func TestBootstrap_TailnetJoinFailure_NoRegister(t *testing.T) {
 	// If the tailnet join fails, registration must not be attempted.
 	srv := registerMock(t, http.StatusOK, map[string]any{"edge_id": "x", "edge_token": "vet_x", "token_expires_at": 1, "poll_interval_seconds": 15})

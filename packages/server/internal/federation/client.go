@@ -180,6 +180,16 @@ var (
 	// ErrRateLimited is returned on 429. The concrete error is a
 	// *RateLimitedError carrying Retry-After.
 	ErrRateLimited = errors.New("federation: rate limited")
+	// ErrBundleValidation wraps any enrollment-bundle structure failure
+	// surfaced during bootstrap (the handler maps it to 400).
+	ErrBundleValidation = errors.New("federation: enrollment bundle validation failed")
+	// ErrTailscaleJoinFailed wraps a tailnet join / identity-read failure
+	// during bootstrap (the handler maps it to 503 — retryable infra).
+	ErrTailscaleJoinFailed = errors.New("federation: tailscale join failed")
+	// ErrTokenPersistFailed wraps a failure to persist the issued Edge
+	// token (the handler maps it to 500). *TokenPersistError matches it
+	// via errors.Is.
+	ErrTokenPersistFailed = errors.New("federation: token persist failed")
 )
 
 // VersionRefusedError carries Vantage's version-refusal detail (426).
@@ -228,6 +238,7 @@ func (e *TokenPersistError) Error() string {
 	return "federation: failed to persist edge token: " + e.Err.Error()
 }
 func (e *TokenPersistError) Unwrap() error { return e.Err }
+func (e *TokenPersistError) Is(target error) bool { return target == ErrTokenPersistFailed }
 
 // ---- Client ----
 

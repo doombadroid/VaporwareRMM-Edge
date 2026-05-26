@@ -316,7 +316,7 @@ func Bootstrap(ctx context.Context, b EnrollmentBundle, edgeVersion string) erro
 func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) error {
 	// ---- Phase 1: validate (no side effects) ----
 	if _, err := ValidateBundle(b); err != nil {
-		return fmt.Errorf("invalid enrollment bundle: %w", err)
+		return fmt.Errorf("%w: %w", ErrBundleValidation, err)
 	}
 	// Fail fast if at-rest encryption is unavailable — we refuse to write
 	// the token or JWT key in plaintext, so there's no point joining the
@@ -335,14 +335,14 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		}
 	}
 	if err := d.ts.Up(ctx, b.TailscaleAuthKey, hostname); err != nil {
-		return fmt.Errorf("federation bootstrap: tailnet join failed (no compensation needed; not yet registered): %w", err)
+		return fmt.Errorf("%w (no compensation needed; not yet registered): %w", ErrTailscaleJoinFailed, err)
 	}
 	identity, ip, err := d.ts.SelfIdentity(ctx)
 	if err != nil {
 		// Joined the tailnet but cannot read our identity. Loud — the
 		// operator may need to inspect the node manually.
 		slog.Error("federation bootstrap: joined tailnet but failed to read tailnet identity; registration aborted", "error", err)
-		return fmt.Errorf("federation bootstrap: read tailnet identity: %w", err)
+		return fmt.Errorf("%w: read tailnet identity: %w", ErrTailscaleJoinFailed, err)
 	}
 
 	// ---- Phase 3: register (Register persists the Edge token = commit) ----
@@ -369,7 +369,7 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 			// operator can recover; the Edge will 401 next request.
 			slog.Error("federation bootstrap: edge token issued but could NOT be persisted — manual recovery needed",
 				"floating_token", tpe.NewToken, "error", tpe.Err)
-			return fmt.Errorf("federation bootstrap: token persist failed after registration: %w", tpe.Err)
+			return fmt.Errorf("federation bootstrap: token persist failed after registration: %w", err)
 		}
 		// Tailnet already joined; registration failed. Loud, no auto-leave.
 		slog.Error("federation bootstrap: registration failed after tailnet join — Edge is on the tailnet but not registered; `tailscale logout` to abandon", "error", err)
