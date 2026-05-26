@@ -16,6 +16,16 @@ import (
 // endpoints (#22 F3). All are super_admin-only: pairing this Edge with a
 // Vantage is an instance-wide action, not per-tenant.
 func RegisterFederationRoutes(api fiber.Router, cfg Config) {
+	// Tenant-readable, minimal network indicator (any authed user),
+	// mirroring /tailscale/connection's read-only transparency card.
+	// Carries only whether this Edge is paired and the Vantage URL —
+	// operational detail (sync times, last error) stays super_admin-only
+	// on /federation/status below.
+	api.Get("/federation/network", func(c *fiber.Ctx) error {
+		s := federation.CurrentStatus()
+		return c.JSON(fiber.Map{"paired": s.Paired, "vantage_url": s.VantageURL})
+	})
+
 	fed := api.Group("/federation", auth.SuperAdminMiddleware())
 
 	// Structure-check a bundle and return a non-secret preview for the
@@ -54,6 +64,11 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config) {
 		}
 		events.AuditLog(userID, "federation.pair", "federation", bundle.TenantID, "paired with "+bundle.VantageURL, c.IP())
 		return c.JSON(fiber.Map{"ok": true, "vantage_url": bundle.VantageURL})
+	})
+
+	// Full federation status for the Settings → Federation page.
+	fed.Get("/status", func(c *fiber.Ctx) error {
+		return c.JSON(federation.CurrentStatus())
 	})
 }
 

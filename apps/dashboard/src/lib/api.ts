@@ -1113,6 +1113,8 @@ export const federationApi = {
   bootstrap: (bundle: unknown) =>
     api.post<{ ok: boolean; vantage_url: string }>('/federation/bootstrap', bundle).then((r) => r.data),
   status: () => api.get<FederationStatus>('/federation/status').then((r) => r.data),
+  network: () =>
+    api.get<{ paired: boolean; vantage_url: string }>('/federation/network').then((r) => r.data),
 };
 
 export default api;
