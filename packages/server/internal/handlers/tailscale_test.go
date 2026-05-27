@@ -8,12 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 
 	"vaporrmm/server/internal/auth"
-	"vaporrmm/server/internal/crypto"
 	"vaporrmm/server/internal/db"
 	"vaporrmm/server/internal/tailscale"
 
@@ -69,27 +67,10 @@ func (f *fakeTSClient) ListDevices(ctx context.Context, tn string) ([]tailscale.
 // tailscaleClientFactory in cleanup.
 func tailscaleTestEnv(t *testing.T, role string) (*fiber.App, func(client tailscaleAPI)) {
 	t.Helper()
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/tailscale.db")
-	}
-	// crypto.init() ran at package import; setting the env var here
-	// is too late. Use the test-only key loader to put the package
-	// into the "enabled" state for the handler's MustBeEnabled gate.
-	if err := crypto.SetKeyForTests("fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY="); err != nil {
-		t.Fatalf("crypto SetKeyForTests: %v", err)
-	}
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 	auth.JWTSecret = "tailscale-test-jwt-secret-needs-to-be-long-enough"
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			_ = db.DB.Close()
-		}
-	})
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	api := app.Group("/api/v1", func(c *fiber.Ctx) error {

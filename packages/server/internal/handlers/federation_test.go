@@ -24,9 +24,25 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-// setupHandlerDB initialises a per-test database so the bootstrap handler's
-// fire-and-forget events.AuditLog goroutine has a live db.DB (mirrors the
-// pattern in branding_test.go / tailscale_test.go).
+// Test DB lifecycle invariant for the handlers package:
+//
+//   - db.DB is initialised EXACTLY ONCE, via handlerDBOnce.Do(). Every test
+//     helper shares that single global initialisation.
+//   - crypto.encKey is set ONCE in TestMain via crypto.SetKeyForTests. Never
+//     per-test: writing the global races the fire-and-forget events.AuditLog
+//     goroutines that prior tests leave reading crypto.encKey (audit-chain
+//     signing) and db.DB.
+//   - Per-test setup calls ResetForTests to truncate tables to a known-empty
+//     state.
+//   - Per-test cleanup MUST NOT call db.DB.Close(): closing the shared global
+//     leaves later tests with a closed connection ("database is closed").
+//   - Per-test cleanup MUST NOT call db.Init() to "reopen": db.DB is
+//     write-once for the package's whole test run.
+//
+// Every DB-touching helper routes through setupHandlerDB to hold this:
+// setupHandlerDB, tailscaleTestEnv, brandingTestEnv, popTestEnv, and the
+// inline setups in oidc_session_test.go / oidc_e2e_test.go. A new helper that
+// needs the DB MUST call setupHandlerDB rather than re-implementing init.
 var handlerDBOnce sync.Once
 
 // TestMain pins the encryption key ONCE for the whole package. crypto reads
