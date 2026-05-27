@@ -48,31 +48,52 @@ export default function FederationSettingsPage() {
   const [role, setRole] = useState('')
   const [status, setStatus] = useState<FederationStatus | null>(null)
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [showDisconnect, setShowDisconnect] = useState(false)
 
-  useEffect(() => {
-    api.get<{ role: string }>('/users/me').then((r) => setRole(r.data.role)).catch(() => setRole(''))
-  }, [])
-
-  const refresh = useCallback(async () => {
+  // Single load path: resolve role, then (for super_admin) fetch status.
+  // One loading flag, always cleared in finally — a failed /users/me no
+  // longer strands the page on a spinner (codex round-4 #2). Retry re-runs.
+  const load = useCallback(async () => {
+    setError(null)
     setLoading(true)
     try {
-      setStatus(await federationApi.status())
+      const me = await api.get<{ role: string }>('/users/me')
+      setRole(me.data.role)
+      if (me.data.role === 'super_admin') {
+        setStatus(await federationApi.status())
+      }
     } catch {
-      setStatus(null)
+      setError('Unable to load federation settings. Please retry.')
     } finally {
       setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    if (role === 'super_admin') refresh()
-  }, [role, refresh])
+    load()
+  }, [load])
 
   const copyURL = () => {
     if (!status?.vantage_url) return
     navigator.clipboard.writeText(status.vantage_url)
     toast.success('Vantage URL copied')
+  }
+
+  if (error) {
+    return (
+      <AuthGuard>
+        <DashboardShell>
+          <PageHeader title="Federation" />
+          <Section title="Federation">
+            <p className="text-sm text-rose-300">{error}</p>
+            <Button size="sm" variant="outline" className="mt-3" onClick={load}>
+              Retry
+            </Button>
+          </Section>
+        </DashboardShell>
+      </AuthGuard>
+    )
   }
 
   if (role && role !== 'super_admin') {
