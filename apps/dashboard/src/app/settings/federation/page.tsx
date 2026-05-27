@@ -80,6 +80,22 @@ export default function FederationSettingsPage() {
     toast.success('Vantage URL copied')
   }
 
+  // Gate the privileged view on a RESOLVED role: while loading or on a
+  // failed /users/me, never fall through to the super-admin federation view
+  // (codex round 4).
+  if (loading) {
+    return (
+      <AuthGuard>
+        <DashboardShell>
+          <PageHeader title="Federation" />
+          <Section title="Federation">
+            <p className="text-sm text-white/50">Loading…</p>
+          </Section>
+        </DashboardShell>
+      </AuthGuard>
+    )
+  }
+
   if (error) {
     return (
       <AuthGuard>
@@ -96,7 +112,7 @@ export default function FederationSettingsPage() {
     )
   }
 
-  if (role && role !== 'super_admin') {
+  if (role !== 'super_admin') {
     return (
       <AuthGuard>
         <DashboardShell>
