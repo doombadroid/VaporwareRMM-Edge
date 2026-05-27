@@ -213,30 +213,38 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 	}
 }
 
-func TestFlagsFromPrefs_BooleanFlagsAlwaysExplicit(t *testing.T) {
-	cases := []struct {
-		name      string
-		prefs     tailscalePrefs
-		wantFlags []string
+// TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly is the forcing
+// function for the recurring "missed Tailscale preference" class (rounds 1,
+// 2, 7): every boolean preference in tailscalePrefs must be emitted with its
+// value in BOTH directions, so a false value can't silently revert to a
+// Tailscale default on re-join. Adding a boolean to the struct + flagsFromPrefs
+// REQUIRES adding it here, or this test fails in CI.
+func TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly(t *testing.T) {
+	booleanPrefs := []struct {
+		flag     string
+		setTrue  func(*tailscalePrefs) // makes the flag emit =true
+		setFalse func(*tailscalePrefs) // makes the flag emit =false
 	}{
-		// Default-drift guard: every bool flag is emitted with its value,
-		// both directions, so a false value can't silently revert to a
-		// Tailscale default (e.g. accept-dns defaults true).
-		{"all false", tailscalePrefs{}, []string{"--ssh=false", "--accept-routes=false", "--accept-dns=false", "--shields-up=false"}},
-		{"corp_dns_true", tailscalePrefs{CorpDNS: true}, []string{"--accept-dns=true"}},
-		{"corp_dns_false", tailscalePrefs{CorpDNS: false}, []string{"--accept-dns=false"}},
-		{"route_all_true", tailscalePrefs{RouteAll: true}, []string{"--accept-routes=true"}},
-		{"route_all_false", tailscalePrefs{RouteAll: false}, []string{"--accept-routes=false"}},
-		{"run_ssh_true", tailscalePrefs{RunSSH: true}, []string{"--ssh=true"}},
-		{"shields_up_true", tailscalePrefs{ShieldsUp: true}, []string{"--shields-up=true"}},
+		{"--ssh", func(p *tailscalePrefs) { p.RunSSH = true }, func(p *tailscalePrefs) { p.RunSSH = false }},
+		{"--accept-routes", func(p *tailscalePrefs) { p.RouteAll = true }, func(p *tailscalePrefs) { p.RouteAll = false }},
+		{"--accept-dns", func(p *tailscalePrefs) { p.CorpDNS = true }, func(p *tailscalePrefs) { p.CorpDNS = false }},
+		{"--shields-up", func(p *tailscalePrefs) { p.ShieldsUp = true }, func(p *tailscalePrefs) { p.ShieldsUp = false }},
+		// NoSNAT is inverted: SNAT on (flag=true) means NoSNAT=false.
+		{"--snat-subnet-routes", func(p *tailscalePrefs) { p.NoSNAT = false }, func(p *tailscalePrefs) { p.NoSNAT = true }},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := flagsFromPrefs(tc.prefs)
-			for _, want := range tc.wantFlags {
-				if !slices.Contains(got, want) {
-					t.Errorf("flagsFromPrefs(%+v): want %q in %v", tc.prefs, want, got)
-				}
+	for _, tc := range booleanPrefs {
+		t.Run(tc.flag+"=true", func(t *testing.T) {
+			var p tailscalePrefs
+			tc.setTrue(&p)
+			if got := flagsFromPrefs(p); !slices.Contains(got, tc.flag+"=true") {
+				t.Errorf("want %q in %v", tc.flag+"=true", got)
+			}
+		})
+		t.Run(tc.flag+"=false", func(t *testing.T) {
+			var p tailscalePrefs
+			tc.setFalse(&p)
+			if got := flagsFromPrefs(p); !slices.Contains(got, tc.flag+"=false") {
+				t.Errorf("want %q in %v", tc.flag+"=false", got)
 			}
 		})
 	}

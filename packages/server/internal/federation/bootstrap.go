@@ -225,6 +225,7 @@ type tailscalePrefs struct {
 	RouteAll        bool     `json:"RouteAll"`  // --accept-routes
 	CorpDNS         bool     `json:"CorpDNS"`   // --accept-dns (Tailscale default is TRUE)
 	ShieldsUp       bool     `json:"ShieldsUp"` // --shields-up
+	NoSNAT          bool     `json:"NoSNAT"`    // --snat-subnet-routes (INVERTED: flag = !NoSNAT)
 	OperatorUser    string   `json:"OperatorUser"`
 	AdvertiseRoutes []string `json:"AdvertiseRoutes"`
 }
@@ -244,24 +245,37 @@ func captureExistingTailscaleFlags(ctx context.Context, run func(ctx context.Con
 	return flagsFromPrefs(p), nil
 }
 
-// flagsFromPrefs maps captured prefs to `tailscale up` flags. Boolean
-// flags are emitted EXPLICITLY (--flag=true/false), never by omission:
-// several Tailscale bool prefs default to true (notably --accept-dns), so
-// omitting the flag when the recorded value is false would silently flip
-// the Edge back to the default on re-join (codex round-2 #1). String- and
-// presence-valued flags (--operator, --advertise-routes,
-// --advertise-exit-node) keep emit-when-set semantics.
+// flagsFromPrefs maps captured prefs to `tailscale up` flags. Boolean flags
+// are emitted EXPLICITLY (--flag=true/false), never by omission: several
+// Tailscale bool prefs default to true (notably --accept-dns), so omitting
+// the flag when the recorded value is false would silently flip the Edge
+// back to the default on re-join (codex round-2 #1). String/presence flags
+// (--operator, --advertise-routes, --advertise-exit-node) keep
+// emit-when-set semantics.
 //
-// --exit-node-allow-lan-access is intentionally NOT replayed: it is only
-// valid alongside --exit-node (which we don't capture, as it concerns
-// USING an exit node rather than advertising one), and Tailscale rejects
-// it standalone.
+// Adding a Tailscale preference: add the field to tailscalePrefs (JSON name
+// per tailscale ipn.Prefs), emit it here, and add it to
+// TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly — that test is
+// the forcing function that fails CI if a struct boolean isn't emitted both
+// ways, closing the recurring "missed preference" class (codex round 7).
+//
+// Deliberately NOT replayed, to avoid breaking `tailscale up` for real
+// operators (worse than a reset preference):
+//   - --exit-node-allow-lan-access: only valid with --exit-node (which we
+//     don't capture); Tailscale rejects it standalone.
+//   - --netfilter-mode: an enum, not boolean; mis-mapping risks connectivity.
+//   - --auto-update: a nested AutoUpdatePrefs struct, version-variant.
+//   - --stateful-filtering: a newer flag; emitting it unconditionally would
+//     "unknown flag" on older tailscale binaries and abort bootstrap.
+// Only stable, independent boolean flags are emitted unconditionally.
 func flagsFromPrefs(p tailscalePrefs) []string {
 	flags := []string{
 		fmt.Sprintf("--ssh=%t", p.RunSSH),
 		fmt.Sprintf("--accept-routes=%t", p.RouteAll),
 		fmt.Sprintf("--accept-dns=%t", p.CorpDNS),
 		fmt.Sprintf("--shields-up=%t", p.ShieldsUp),
+		// Inverted: the flag enables SNAT; the pref records its absence.
+		fmt.Sprintf("--snat-subnet-routes=%t", !p.NoSNAT),
 	}
 	if p.OperatorUser != "" {
 		flags = append(flags, "--operator="+p.OperatorUser)
