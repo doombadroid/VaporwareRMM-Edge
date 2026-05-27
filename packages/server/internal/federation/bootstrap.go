@@ -378,6 +378,16 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		slog.Error("federation bootstrap: joined tailnet but failed to read tailnet identity; registration aborted", "error", err)
 		return fmt.Errorf("%w: read tailnet identity: %w", ErrTailscaleJoinFailed, err)
 	}
+	// `tailscale status` can succeed with an empty Self.ID / no IP when the
+	// node is pending approval or otherwise not fully authenticated.
+	// Registering an empty identity/IP would leave Vantage with no way to
+	// reach this Edge (codex round 6).
+	if identity == "" || ip == "" {
+		slog.Error("federation bootstrap: tailscale reported an empty identity or IP; node not fully authenticated",
+			"identity_empty", identity == "", "ip_empty", ip == "",
+			"remediation", "wait for tailnet authorization to complete, then retry; check `tailscale status` for node state")
+		return fmt.Errorf("%w: tailnet identity or IP is empty (node not fully authenticated)", ErrTailscaleJoinFailed)
+	}
 
 	// ---- Phase 3: register (Register persists the Edge token = commit) ----
 	client := NewClient(Config{

@@ -457,6 +457,45 @@ func TestValidateVantageURL_Strict(t *testing.T) {
 	}
 }
 
+func TestBootstrap_EmptyTailscaleIdentity_FailsBeforeRegister(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{id: "", ip: "100.64.0.1"}, store, srv.Client(), &audited, &started)
+	err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if !errors.Is(err, ErrTailscaleJoinFailed) {
+		t.Fatalf("want ErrTailscaleJoinFailed, got %v", err)
+	}
+	if started != nil {
+		t.Error("runtime started despite empty tailscale identity")
+	}
+	if tok, _ := store.snapshot(); tok != "" {
+		t.Error("token persisted despite empty tailscale identity (register should not have run)")
+	}
+}
+
+func TestBootstrap_EmptyTailscaleIP_FailsBeforeRegister(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{id: "node-abc", ip: ""}, store, srv.Client(), &audited, &started)
+	err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if !errors.Is(err, ErrTailscaleJoinFailed) {
+		t.Fatalf("want ErrTailscaleJoinFailed, got %v", err)
+	}
+	if started != nil {
+		t.Error("runtime started despite empty tailscale IP")
+	}
+}
+
 func TestBootstrap_TailnetJoinFailure_NoRegister(t *testing.T) {
 	// If the tailnet join fails, registration must not be attempted.
 	srv := registerMock(t, http.StatusOK, map[string]any{"edge_id": "x", "edge_token": "vet_x", "token_expires_at": 1, "poll_interval_seconds": 15})
