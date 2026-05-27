@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import Link from 'next/link'
 import { Button } from '@/components/ui/button'
 import { toast } from 'sonner'
 import { branding as brandingApi, default as api, totpApi } from '@/lib/api'
@@ -181,6 +182,7 @@ export default function SettingsPage() {
                   </div>
                 </Section>
                 <TailscaleIndicator />
+                <FederationIndicator />
               </>
             )}
 
@@ -557,6 +559,52 @@ function TailscaleIndicator() {
       <p className="text-[11.5px] text-white/35 mt-1.5">
         Network configuration is managed by your administrator.
       </p>
+    </Section>
+  )
+}
+
+// FederationIndicator: read-only view of whether this Edge is paired with
+// a Vantage. Mirrors TailscaleIndicator (#18). Tenant admins can't reach
+// Settings → Federation (super_admin only), so this card is their only
+// view and they see the "managed by your administrator" note. A super_admin
+// instead gets a link into the full management page — without it the only
+// way to reach /settings/federation is to type the URL (codex round 7).
+// The /federation/network endpoint returns just { paired, vantage_url } —
+// no sync times or errors leak to tenants.
+function FederationIndicator() {
+  const [net, setNet] = useState<{ paired?: boolean; vantage_url?: string }>({})
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false)
+  useEffect(() => {
+    api.get('/federation/network').then(r => setNet(r.data)).catch(() => setNet({ paired: false }))
+    api.get<{ role: string }>('/users/me')
+      .then(r => setIsSuperAdmin(r.data.role === 'super_admin'))
+      .catch(() => setIsSuperAdmin(false))
+  }, [])
+  return (
+    <Section title="Federation" className="mb-0">
+      <div className="flex items-center gap-3">
+        <StatusDot tone={net.paired ? 'online' : 'muted'} pulse={!!net.paired} />
+        {net.paired ? (
+          <span className="text-[12.5px] text-white/80">
+            Network — federated to{' '}
+            <span className="font-mono text-white">{net.vantage_url || 'Vantage'}</span>
+          </span>
+        ) : (
+          <span className="text-[12.5px] text-white/55">Network — standalone</span>
+        )}
+      </div>
+      {isSuperAdmin ? (
+        <Link
+          href="/settings/federation"
+          className="inline-block text-[11.5px] text-cyan-400 hover:text-cyan-300 mt-1.5"
+        >
+          Manage federation →
+        </Link>
+      ) : (
+        <p className="text-[11.5px] text-white/35 mt-1.5">
+          Federation is managed by your administrator.
+        </p>
+      )}
     </Section>
   )
 }

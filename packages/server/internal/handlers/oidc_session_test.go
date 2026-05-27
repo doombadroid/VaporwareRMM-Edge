@@ -3,7 +3,6 @@ package handlers
 import (
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"testing"
 
 	"vaporrmm/server/internal/db"
@@ -30,21 +29,9 @@ func computeTokenHashForTest(jwt string) string {
 // Any future schema change to user_sessions must update both
 // createOIDCSession and this test in the same commit.
 func TestOIDCCreateSessionPopulatesAllNotNull(t *testing.T) {
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/oidc_session_test.db")
-	}
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			db.DB.Close()
-		}
-	})
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 
 	const (
 		fakeJWT = "fake.jwt.value-that-just-needs-to-hash-to-something"

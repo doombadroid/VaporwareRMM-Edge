@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"vaporrmm/server/internal/auth"
 	"vaporrmm/server/internal/db"
 )
 
@@ -23,7 +22,7 @@ func TestHeartbeatPersistsKernelMemoryDisk(t *testing.T) {
 	app := popTestEnv(t)
 
 	const wantMemory = int64(137_438_953_472) // 128 GB — well above int4
-	const wantDisk = int64(2_199_023_255_552)  // 2 TB
+	const wantDisk = int64(2_199_023_255_552) // 2 TB
 	const wantKernel = "7.0.3-cachyos-gentoo-dist"
 
 	// First-register so the agent_tokens row exists and the
@@ -95,7 +94,7 @@ func TestHeartbeatDoesNotClobberValuesWithZero(t *testing.T) {
 	app := popTestEnv(t)
 
 	const wantMemory = int64(8_589_934_592) // 8 GB
-	const wantDisk = int64(500_000_000_000)  // ~500 GB
+	const wantDisk = int64(500_000_000_000) // ~500 GB
 	const wantKernel = "5.15.0-ubuntu"
 
 	bearer := strings.Repeat("b", 40)
@@ -147,7 +146,4 @@ func TestHeartbeatDoesNotClobberValuesWithZero(t *testing.T) {
 	if gotKernel != wantKernel {
 		t.Errorf("kernel_version clobbered by empty heartbeat: got %q, want %q", gotKernel, wantKernel)
 	}
-
-	// Keep the auth var live so the lint doesn't whine.
-	_ = auth.TokenMu
 }

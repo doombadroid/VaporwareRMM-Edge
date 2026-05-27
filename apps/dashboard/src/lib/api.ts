@@ -1087,4 +1087,35 @@ export const aiApi = {
     }>('/admin/ai/assist/script', { query, language, customer_id: customerID }).then((r) => r.data),
 };
 
+// Federation (F3, #22): Edge-internal pairing endpoints (super_admin only).
+export type BundlePreview = {
+  vantage_url: string;
+  tenant_id: string;
+  expires_at: number;
+  expires_in_seconds: number;
+  notes: string;
+};
+
+export type FederationStatus = {
+  status: string; // unpaired | active | disconnected | manual_recovery_required
+  paired: boolean;
+  vantage_url: string;
+  tenant_id: string;
+  connected: boolean;
+  last_sync: string;
+  last_error: string;
+  last_error_at: string;
+  token_expires_at: string;
+};
+
+export const federationApi = {
+  validateBundle: (bundle: unknown) =>
+    api.post<BundlePreview>('/federation/validate-bundle', bundle).then((r) => r.data),
+  bootstrap: (bundle: unknown) =>
+    api.post<{ ok: boolean; vantage_url: string }>('/federation/bootstrap', bundle).then((r) => r.data),
+  status: () => api.get<FederationStatus>('/federation/status').then((r) => r.data),
+  network: () =>
+    api.get<{ paired: boolean; vantage_url: string }>('/federation/network').then((r) => r.data),
+};
+
 export default api;

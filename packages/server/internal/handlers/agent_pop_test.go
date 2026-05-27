@@ -42,34 +42,22 @@ func permissiveOutboundClient(d time.Duration) *http.Client {
 // touching tenants table state.
 func popTestEnv(t *testing.T) *fiber.App {
 	t.Helper()
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/agent_pop.db")
-	}
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 	os.Setenv("REGISTRATION_SECRET", "test-reg")
 	os.Unsetenv("VAPOR_REFUSE_LEGACY_BYPASS_AFTER")
 	auth.JWTSecret = "agent-pop-test-jwt-secret-needs-to-be-long-enough"
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
 	// Reset rate-limit state between tests; the registration route
 	// has a 10/min per-IP gate and the table tests blow past it.
 	auth.ResetRateLimitStoreForTests()
 	t.Cleanup(func() {
-		// Drain async audit/webhook goroutines BEFORE closing the
-		// DB so their writes land against the connection they
-		// intended. Without this, the race detector (correctly)
-		// flagged the prior test's pending TriggerEmailAlerts
-		// goroutine reading db.DB while the next test's setup
-		// reassigned it. Codex PR review (P2, agent_pop_test.go:60)
-		// flagged this leak; this WaitGroup drains it.
+		// Drain async audit/webhook goroutines so their writes land against
+		// the shared db.DB before the next test's ResetForTests truncates it.
+		// The global is init-once and never closed (see the invariant in
+		// federation_test.go), which is what removed the prior db.DB-reassign
+		// race; this drain keeps the audit/webhook writes deterministic.
 		events.WaitAsyncOpsForTests()
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			_ = db.DB.Close()
-		}
 		auth.TokenMu.Lock()
 		auth.RegisteredTokens = make(map[string]*models.AgentToken)
 		auth.TokenMu.Unlock()

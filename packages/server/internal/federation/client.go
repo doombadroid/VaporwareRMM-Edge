@@ -1,0 +1,584 @@
+// Package federation is the Edge-side client for VaporwareRMM Vantage
+// (federation v1, design lock VaporwareRMM-Edge#22, phase F3).
+//
+// It lets a standalone Edge become a federated Edge: consume an
+// operator-delivered enrollment bundle, register with Vantage, poll for
+// operator commands, push events out-of-band, and rotate its bearer
+// token. The package ships the protocol layer only — F4 wires command
+// delivery to endpoints, F5 consumes drill-through SSO, F6 unpairs.
+//
+// The contracts implemented here mirror the Vantage server byte-for-byte
+// (Vantage handlers/edge_federation.go, locked in F2 / PR #1). When the
+// two disagree, Vantage is authoritative.
+//
+// Single-process assumption: Edge is intentionally single-node (#22 Q10
+// multi-node is Vantage-only). TokenStore, ChainHeadProvider and
+// CheckpointRecorder are interfaces so the runtime can inject the real
+// DB/file-backed implementations and tests can inject in-memory fakes.
+package federation
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// DefaultEdgeVersion is the semver the client reports to Vantage (#22 Q6)
+// when the caller does not supply one. Overridden at construction by the
+// real build version.
+const DefaultEdgeVersion = "0.1.0"
+
+// ---- Wire types (match Vantage handlers/edge_federation.go) ----
+
+// ChainHead is the (seq, signature) pair attesting an audit hash chain's
+// latest entry. Exchanged on every poll/events request (#22 Q9).
+type ChainHead struct {
+	Seq       int64  `json:"seq"`
+	Signature string `json:"signature"`
+}
+
+// EnrollmentBundle is the operator-delivered bootstrap payload (#22 Q3).
+// Delivered out-of-band to the Edge install; consumed exactly once.
+type EnrollmentBundle struct {
+	EnrollmentToken     string `json:"enrollment_token"`
+	TailscaleAuthKey    string `json:"tailscale_auth_key"`
+	VantageJWTPublicKey string `json:"vantage_jwt_public_key"`
+	VantageURL          string `json:"vantage_url"`
+	ExpiresAt           int64  `json:"expires_at"`
+	TenantID            string `json:"tenant_id"`
+	Notes               string `json:"notes"`
+}
+
+// RegisterRequest is the POST /api/edge/register body. tailnet_identity
+// and tailnet_ip are only known after the bundle's Tailscale auth key
+// joins the tailnet, so bootstrap (F3 commit 5) fills them — the bundle
+// alone is insufficient to build this.
+type RegisterRequest struct {
+	EnrollmentToken string `json:"enrollment_token"`
+	EdgeVersion     string `json:"edge_version"`
+	EdgeHostname    string `json:"edge_hostname"`
+	TailnetIdentity string `json:"tailnet_identity"`
+	TailnetIP       string `json:"tailnet_ip"`
+}
+
+// RegisterResponse is the 200 body from /api/edge/register.
+type RegisterResponse struct {
+	EdgeID              string `json:"edge_id"`
+	EdgeToken           string `json:"edge_token"`
+	TokenExpiresAt      int64  `json:"token_expires_at"`
+	PollIntervalSeconds int    `json:"poll_interval_seconds"`
+}
+
+// PollRequest is the POST /api/edge/poll body.
+type PollRequest struct {
+	EdgeVersion    string    `json:"edge_version"`
+	AuditChainHead ChainHead `json:"audit_chain_head"`
+}
+
+// PollResponse is the 200 body from /api/edge/poll.
+//
+// NewEdgeToken arrives as JSON null when no rotation is due; null
+// decodes to "" in a Go string, so callers test NewEdgeToken != "".
+// NewTokenExpiresAt is omitted entirely unless rotating, decoding to 0.
+type PollResponse struct {
+	VantageVersion         string          `json:"vantage_version"`
+	AuditChainHead         ChainHead       `json:"audit_chain_head"`
+	Commands               json.RawMessage `json:"commands"`
+	NewEdgeToken           string          `json:"new_edge_token"`
+	NewTokenExpiresAt      int64           `json:"new_token_expires_at"`
+	NextPollAfterSeconds   int             `json:"next_poll_after_seconds"`
+	MinRequiredEdgeVersion string          `json:"min_required_edge_version"`
+}
+
+// Event is one out-of-band event pushed to /api/edge/events. Accepted
+// types (F2 allowlist): heartbeat, alert, command_result,
+// inventory_summary.
+type Event struct {
+	CorrelationID string          `json:"correlation_id"`
+	Type          string          `json:"type"`
+	OccurredAt    int64           `json:"occurred_at"`
+	Payload       json.RawMessage `json:"payload"`
+}
+
+// EventsRequest is the POST /api/edge/events body. Vantage caps a batch
+// at MaxEventsPerBatch; over that it returns 400.
+type EventsRequest struct {
+	Events         []Event   `json:"events"`
+	AuditChainHead ChainHead `json:"audit_chain_head"`
+}
+
+// RejectedEvent is one entry in the events response rejected list.
+type RejectedEvent struct {
+	CorrelationID string `json:"correlation_id"`
+	Reason        string `json:"reason"`
+}
+
+// EventsResponse is the 200 body from /api/edge/events.
+type EventsResponse struct {
+	Accepted int             `json:"accepted"`
+	Rejected []RejectedEvent `json:"rejected"`
+}
+
+// MaxEventsPerBatch mirrors Vantage's server-side cap. The client does
+// not pre-reject oversized batches — Vantage owns the limit and returns
+// 400, which the client surfaces — but callers can use this to chunk.
+const MaxEventsPerBatch = 100
+
+// ---- Collaborator interfaces ----
+
+// TokenStore abstracts bearer-token persistence. Set MUST be atomic
+// (rename-after-fsync or DB transaction): the F2 rotation contract
+// requires the new token to be durable before any subsequent request.
+type TokenStore interface {
+	Get() (token string, expiresAt time.Time, err error)
+	Set(token string, expiresAt time.Time) error
+	Clear() error
+}
+
+// ChainHeadProvider reads Edge's current audit chain head for inclusion
+// in poll/events requests.
+type ChainHeadProvider interface {
+	LatestChainHead() (seq int64, signature string, err error)
+}
+
+// CheckpointRecorder stores Vantage's chain head as reported in poll
+// responses (cross-attestation, #22 Q9). Append-only.
+type CheckpointRecorder interface {
+	RecordVantageChainCheckpoint(seq int64, signature, recordedDuring string) error
+}
+
+// ---- Sentinel errors ----
+//
+// Any new sentinel that federation.Bootstrap (or Register) can surface MUST
+// also be added to handlers/federation.go's bootstrapErrStatus switch AND to
+// TestBootstrapErrStatus_AllExportedSentinelsCovered's bootstrapSentinels
+// list — the suite fails if a bootstrap-relevant sentinel is left mapped to
+// the default 500 (codex round-4: ends the recurring missing-case finding).
+// Poll/events-only sentinels (ErrTokenExpired, ErrTokenRotatedConcurrently)
+// are exempt; they never reach bootstrap.
+
+var (
+	// ErrEnrollmentInvalid is returned by Register on 401 (enrollment
+	// token unknown or expired).
+	ErrEnrollmentInvalid = errors.New("federation: enrollment token invalid or expired")
+	// ErrEnrollmentConsumed is returned by Register on 409.
+	ErrEnrollmentConsumed = errors.New("federation: enrollment token already consumed")
+	// ErrVersionTooOld is returned on 426. The concrete error is a
+	// *VersionRefusedError carrying the server's version fields.
+	ErrVersionTooOld = errors.New("federation: edge version below minimum required")
+	// ErrTokenRotatedConcurrently is returned on 401 with response code
+	// "token_concurrently_rotated": the presented token was superseded
+	// server-side. The Edge must re-enroll.
+	ErrTokenRotatedConcurrently = errors.New("federation: token rotated concurrently; re-enroll")
+	// ErrTokenExpired is returned on a generic 401 (missing, expired, or
+	// unknown bearer token) from poll/events.
+	ErrTokenExpired = errors.New("federation: edge token missing, expired, or unknown")
+	// ErrVantageUnreachable wraps any transport error (network, timeout,
+	// connection refused). Drives the "operate standalone" logic (#22
+	// Q7): a federated Edge keeps managing endpoints while Vantage is
+	// down. The concrete error is an *UnreachableError.
+	ErrVantageUnreachable = errors.New("federation: vantage unreachable")
+	// ErrRateLimited is returned on 429. The concrete error is a
+	// *RateLimitedError carrying Retry-After.
+	ErrRateLimited = errors.New("federation: rate limited")
+	// ErrBundleValidation wraps any enrollment-bundle structure failure
+	// surfaced during bootstrap (the handler maps it to 400).
+	ErrBundleValidation = errors.New("federation: enrollment bundle validation failed")
+	// ErrTailscaleJoinFailed wraps a tailnet join / identity-read failure
+	// during bootstrap (the handler maps it to 503 — retryable infra).
+	ErrTailscaleJoinFailed = errors.New("federation: tailscale join failed")
+	// ErrTokenPersistFailed wraps a failure to persist the issued Edge
+	// token (the handler maps it to 500). *TokenPersistError matches it
+	// via errors.Is.
+	ErrTokenPersistFailed = errors.New("federation: token persist failed")
+	// ErrProtocolViolation is returned when Vantage's response breaks the F2
+	// contract — e.g. a 200 poll response with no audit_chain_head.
+	ErrProtocolViolation = errors.New("federation: vantage protocol violation")
+)
+
+// VersionRefusedError carries Vantage's version-refusal detail (426).
+type VersionRefusedError struct {
+	RequiredMinVersion string
+	CurrentVersion     string
+}
+
+func (e *VersionRefusedError) Error() string {
+	return fmt.Sprintf("federation: edge version %s below required minimum %s",
+		e.CurrentVersion, e.RequiredMinVersion)
+}
+func (e *VersionRefusedError) Is(target error) bool { return target == ErrVersionTooOld }
+
+// RateLimitedError carries the Retry-After hint from a 429.
+type RateLimitedError struct {
+	RetryAfter time.Duration
+}
+
+func (e *RateLimitedError) Error() string {
+	return fmt.Sprintf("federation: rate limited; retry after %s", e.RetryAfter)
+}
+func (e *RateLimitedError) Is(target error) bool { return target == ErrRateLimited }
+
+// UnreachableError wraps the underlying transport failure.
+type UnreachableError struct{ Err error }
+
+func (e *UnreachableError) Error() string { return "federation: vantage unreachable: " + e.Err.Error() }
+func (e *UnreachableError) Unwrap() error { return e.Err }
+func (e *UnreachableError) Is(target error) bool {
+	return target == ErrVantageUnreachable
+}
+
+// TokenPersistError is returned when a freshly issued/rotated token could
+// not be saved to the TokenStore. The token is now "floating" — Vantage
+// considers it live but the Edge could not persist it. NewToken is
+// exposed (not embedded in Error()) so the caller can log it for manual
+// operator recovery without it leaking into every err-printing log line.
+type TokenPersistError struct {
+	NewToken  string
+	ExpiresAt int64
+	Err       error
+}
+
+func (e *TokenPersistError) Error() string {
+	return "federation: failed to persist edge token: " + e.Err.Error()
+}
+func (e *TokenPersistError) Unwrap() error        { return e.Err }
+func (e *TokenPersistError) Is(target error) bool { return target == ErrTokenPersistFailed }
+
+// ---- Client ----
+
+// Client speaks the Edge→Vantage federation protocol. The bearer token
+// is read from TokenStore on every authenticated call — the client never
+// caches it in memory, so TokenStore is the single source of truth and
+// rotation takes effect immediately.
+type Client struct {
+	vantageURL  string
+	edgeVersion string
+	httpClient  *http.Client
+	tokenStore  TokenStore
+	chainHead   ChainHeadProvider
+	checkpoint  CheckpointRecorder
+}
+
+// Config configures a Client. VantageURL, TokenStore, ChainHead and
+// Checkpoint are required for full operation; tests may supply fakes.
+type Config struct {
+	VantageURL  string
+	EdgeVersion string
+	HTTPClient  *http.Client
+	TokenStore  TokenStore
+	ChainHead   ChainHeadProvider
+	Checkpoint  CheckpointRecorder
+}
+
+// NewClient builds a Client. A nil HTTPClient gets a default with a 30s
+// timeout. A trailing slash on VantageURL is trimmed so path joins are
+// clean.
+func NewClient(cfg Config) *Client {
+	hc := cfg.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	ev := cfg.EdgeVersion
+	if ev == "" {
+		ev = DefaultEdgeVersion
+	}
+	return &Client{
+		vantageURL:  strings.TrimRight(cfg.VantageURL, "/"),
+		edgeVersion: ev,
+		httpClient:  hc,
+		tokenStore:  cfg.TokenStore,
+		chainHead:   cfg.ChainHead,
+		checkpoint:  cfg.Checkpoint,
+	}
+}
+
+// EdgeVersion returns the semver the client reports to Vantage.
+func (c *Client) EdgeVersion() string { return c.edgeVersion }
+
+// Register consumes an enrollment token and obtains a long-lived Edge
+// bearer token, persisting it via TokenStore before returning. The
+// caller (bootstrap) supplies tailnet_identity/tailnet_ip discovered
+// after the tailnet join; EnrollmentToken comes from the bundle.
+//
+// On a successful 200 whose token cannot be persisted, Register returns a
+// *TokenPersistError carrying the floating token so the operator can
+// recover manually.
+func (c *Client) Register(ctx context.Context, req RegisterRequest) (RegisterResponse, error) {
+	if req.EdgeVersion == "" {
+		req.EdgeVersion = c.edgeVersion
+	}
+	status, body, hdr, err := c.post(ctx, "/api/edge/register", "", req)
+	if err != nil {
+		return RegisterResponse{}, err
+	}
+	switch status {
+	case http.StatusOK:
+		var resp RegisterResponse
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return RegisterResponse{}, fmt.Errorf("federation: register: decode response: %w", derr)
+		}
+		// Validate before persisting: a 200 with an empty edge_token would
+		// persist "" (FileTokenStore accepts it), then every request omits
+		// the Authorization header and 401s — with the enrollment token
+		// already consumed, the operator is stuck (codex round 6).
+		if resp.EdgeID == "" {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response missing edge_id", ErrProtocolViolation)
+		}
+		if resp.EdgeToken == "" {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response missing edge_token", ErrProtocolViolation)
+		}
+		if resp.TokenExpiresAt <= time.Now().Unix() {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response token already expired (expires_at=%d)", ErrProtocolViolation, resp.TokenExpiresAt)
+		}
+		if serr := c.tokenStore.Set(resp.EdgeToken, time.Unix(resp.TokenExpiresAt, 0)); serr != nil {
+			return resp, &TokenPersistError{NewToken: resp.EdgeToken, ExpiresAt: resp.TokenExpiresAt, Err: serr}
+		}
+		return resp, nil
+	case http.StatusUnauthorized:
+		return RegisterResponse{}, ErrEnrollmentInvalid
+	case http.StatusConflict:
+		return RegisterResponse{}, ErrEnrollmentConsumed
+	case http.StatusUpgradeRequired:
+		return RegisterResponse{}, versionRefused(body)
+	case http.StatusTooManyRequests:
+		return RegisterResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
+	default:
+		return RegisterResponse{}, unexpectedStatus("register", status, body)
+	}
+}
+
+// Poll sends a poll request and returns Vantage's response. It reads the
+// bearer token and the Edge chain head, and — on success — persists any
+// rotated token (atomically, before returning) and records Vantage's
+// chain head as a checkpoint. Token persistence happens before checkpoint
+// recording so a checkpoint write failure never strands a rotated token.
+func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
+	token, _, err := c.tokenStore.Get()
+	if err != nil {
+		return PollResponse{}, fmt.Errorf("federation: poll: read token: %w", err)
+	}
+	seq, sig, err := c.chainHead.LatestChainHead()
+	if err != nil {
+		return PollResponse{}, fmt.Errorf("federation: poll: read chain head: %w", err)
+	}
+	req := PollRequest{
+		EdgeVersion:    c.edgeVersion,
+		AuditChainHead: ChainHead{Seq: seq, Signature: sig},
+	}
+	status, body, hdr, err := c.post(ctx, "/api/edge/poll", token, req)
+	if err != nil {
+		return PollResponse{}, err
+	}
+	switch status {
+	case http.StatusOK:
+		var resp PollResponse
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return PollResponse{}, fmt.Errorf("federation: poll: decode response: %w", derr)
+		}
+		// Validate Vantage's response against the F2 contract before acting
+		// on it (codex round 7 sweep). vantage_version is required for
+		// compatibility checks.
+		if resp.VantageVersion == "" {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing vantage_version", ErrProtocolViolation)
+		}
+		// Vantage guarantees a non-empty chain head in every poll response
+		// (F2 contract). A missing one is a protocol violation — version
+		// skew or a Vantage bug — and accepting it silently would let
+		// cross-attestation proceed without an anchor (codex round 5).
+		if resp.AuditChainHead.Seq <= 0 || resp.AuditChainHead.Signature == "" {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing audit_chain_head", ErrProtocolViolation)
+		}
+		// A rotation must carry a future expiry, or we'd persist a token
+		// that is already dead (codex round 7).
+		if resp.NewEdgeToken != "" && resp.NewTokenExpiresAt <= time.Now().Unix() {
+			return PollResponse{}, fmt.Errorf("%w: new_edge_token provided but new_token_expires_at (%d) is not in the future", ErrProtocolViolation, resp.NewTokenExpiresAt)
+		}
+		// Atomic-persist contract (F2): the old token is dead the
+		// instant Vantage issued the new one. Persist before returning
+		// so no subsequent request uses the stale token.
+		if resp.NewEdgeToken != "" {
+			if serr := c.tokenStore.Set(resp.NewEdgeToken, time.Unix(resp.NewTokenExpiresAt, 0)); serr != nil {
+				return PollResponse{}, &TokenPersistError{
+					NewToken: resp.NewEdgeToken, ExpiresAt: resp.NewTokenExpiresAt, Err: serr,
+				}
+			}
+		}
+		// Record Vantage's chain head (cross-attestation). Guaranteed
+		// non-empty by the protocol-violation check above.
+		if c.checkpoint != nil {
+			if rerr := c.checkpoint.RecordVantageChainCheckpoint(
+				resp.AuditChainHead.Seq, resp.AuditChainHead.Signature, "poll"); rerr != nil {
+				return PollResponse{}, fmt.Errorf("federation: poll: record checkpoint: %w", rerr)
+			}
+		}
+		return resp, nil
+	case http.StatusUnauthorized:
+		if parseAPIError(body).codeString() == "token_concurrently_rotated" {
+			return PollResponse{}, ErrTokenRotatedConcurrently
+		}
+		return PollResponse{}, ErrTokenExpired
+	case http.StatusUpgradeRequired:
+		return PollResponse{}, versionRefused(body)
+	case http.StatusTooManyRequests:
+		return PollResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
+	default:
+		return PollResponse{}, unexpectedStatus("poll", status, body)
+	}
+}
+
+// PushEvents pushes a batch of out-of-band events. It includes the Edge
+// chain head (required by Vantage; an empty head yields a 400 the client
+// surfaces). Oversized batches (> MaxEventsPerBatch) are rejected by
+// Vantage with 400; the client relays that error.
+func (c *Client) PushEvents(ctx context.Context, events []Event) (EventsResponse, error) {
+	token, _, err := c.tokenStore.Get()
+	if err != nil {
+		return EventsResponse{}, fmt.Errorf("federation: events: read token: %w", err)
+	}
+	seq, sig, err := c.chainHead.LatestChainHead()
+	if err != nil {
+		return EventsResponse{}, fmt.Errorf("federation: events: read chain head: %w", err)
+	}
+	req := EventsRequest{
+		Events:         events,
+		AuditChainHead: ChainHead{Seq: seq, Signature: sig},
+	}
+	status, body, hdr, err := c.post(ctx, "/api/edge/events", token, req)
+	if err != nil {
+		return EventsResponse{}, err
+	}
+	switch status {
+	case http.StatusOK:
+		var resp EventsResponse
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return EventsResponse{}, fmt.Errorf("federation: events: decode response: %w", derr)
+		}
+		// Validate the response shape (codex round 7 sweep).
+		if resp.Accepted < 0 {
+			return EventsResponse{}, fmt.Errorf("%w: events response accepted is negative (%d)", ErrProtocolViolation, resp.Accepted)
+		}
+		for i, rj := range resp.Rejected {
+			if rj.CorrelationID == "" || rj.Reason == "" {
+				return EventsResponse{}, fmt.Errorf("%w: events response rejected[%d] missing correlation_id or reason", ErrProtocolViolation, i)
+			}
+		}
+		return resp, nil
+	case http.StatusUnauthorized:
+		if parseAPIError(body).codeString() == "token_concurrently_rotated" {
+			return EventsResponse{}, ErrTokenRotatedConcurrently
+		}
+		return EventsResponse{}, ErrTokenExpired
+	case http.StatusTooManyRequests:
+		return EventsResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
+	default:
+		return EventsResponse{}, unexpectedStatus("events", status, body)
+	}
+}
+
+// ---- HTTP plumbing ----
+
+// post marshals reqBody, POSTs it to path with the canonical lowercase
+// "bearer " scheme (F2 round-7 fix; Vantage parses case-insensitively but
+// lowercase is the agreed canonical form), and returns the status, body
+// bytes, and response headers. Any transport failure is wrapped as
+// *UnreachableError so callers can branch on ErrVantageUnreachable.
+func (c *Client) post(ctx context.Context, path, authToken string, reqBody any) (int, []byte, http.Header, error) {
+	buf, err := json.Marshal(reqBody)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("federation: marshal request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.vantageURL+path, bytes.NewReader(buf))
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("federation: build request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if authToken != "" {
+		req.Header.Set("Authorization", "bearer "+authToken)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, nil, nil, &UnreachableError{Err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		// The exchange did not complete; treat as an outage so the
+		// runtime keeps Edge operating standalone and retries.
+		return resp.StatusCode, nil, resp.Header, &UnreachableError{Err: err}
+	}
+	return resp.StatusCode, body, resp.Header, nil
+}
+
+// apiError is the shape of a Vantage error body. Code is sometimes a JSON
+// number (e.g. 401, 429) and sometimes a string (e.g.
+// "token_concurrently_rotated"), so it decodes as any.
+type apiError struct {
+	Error              string `json:"error"`
+	Code               any    `json:"code"`
+	RequiredMinVersion string `json:"required_min_version"`
+	CurrentVersion     string `json:"current_version"`
+}
+
+func parseAPIError(body []byte) apiError {
+	var e apiError
+	_ = json.Unmarshal(body, &e)
+	return e
+}
+
+func (e apiError) codeString() string {
+	switch v := e.Code.(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	default:
+		return ""
+	}
+}
+
+func versionRefused(body []byte) error {
+	ae := parseAPIError(body)
+	return &VersionRefusedError{
+		RequiredMinVersion: ae.RequiredMinVersion,
+		CurrentVersion:     ae.CurrentVersion,
+	}
+}
+
+func unexpectedStatus(op string, status int, body []byte) error {
+	msg := strings.TrimSpace(parseAPIError(body).Error)
+	if msg == "" {
+		msg = strings.TrimSpace(string(body))
+	}
+	return fmt.Errorf("federation: %s: unexpected status %d: %s", op, status, msg)
+}
+
+// retryAfter parses the Retry-After header (delta-seconds or HTTP-date).
+// Returns 0 when absent or unparseable.
+func retryAfter(h http.Header) time.Duration {
+	if h == nil {
+		return 0
+	}
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}

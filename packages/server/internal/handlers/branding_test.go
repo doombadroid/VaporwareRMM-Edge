@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"vaporrmm/server/internal/auth"
-	"vaporrmm/server/internal/db"
 
 	"github.com/gofiber/fiber/v2"
 )
@@ -24,22 +23,10 @@ import (
 // role=admin so the PUT path is reachable without minting a real JWT.
 func brandingTestEnv(t *testing.T) *fiber.App {
 	t.Helper()
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/branding.db")
-	}
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 	auth.JWTSecret = "branding-test-jwt-secret-needs-to-be-long-enough"
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			_ = db.DB.Close()
-		}
-	})
 
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
 	// Stub auth: drop a fake admin into locals so AdminMiddleware accepts

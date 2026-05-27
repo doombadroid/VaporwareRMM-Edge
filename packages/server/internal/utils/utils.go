@@ -7,9 +7,7 @@ import (
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -84,40 +82,6 @@ func buildAgentTLSConfig() *tls.Config {
 	}
 
 	return config
-}
-
-// validateAgentIP enforces the same SSRF guard for every server→agent
-// outbound call. Loopback / link-local / metadata addresses are refused;
-// private addresses are NOT refused because legitimate agents sit on
-// 10.x / 192.168.x / 100.64.x (Tailscale CGNAT) — the trust root for
-// agent calls is the bearer token, not the address class.
-func validateAgentIP(agentIP string) error {
-	check := func(ip net.IP) error {
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return fmt.Errorf("agent IP %s is not allowed", ip.String())
-		}
-		// Cloud-metadata: AWS/GCP/Azure 169.254.169.254 is link-local
-		// (caught above), but Alibaba's 100.100.100.200 sits in CGNAT
-		// alongside legitimate Tailscale addresses, so check that one
-		// specifically instead of refusing all of 100.64.0.0/10.
-		if ip4 := ip.To4(); ip4 != nil && ip4[0] == 100 && ip4[1] == 100 && ip4[2] == 100 && ip4[3] == 200 {
-			return fmt.Errorf("agent IP %s is a cloud-metadata address", ip.String())
-		}
-		return nil
-	}
-	if ip := net.ParseIP(agentIP); ip != nil {
-		return check(ip)
-	}
-	ips, err := net.LookupIP(agentIP)
-	if err != nil || len(ips) == 0 {
-		return fmt.Errorf("failed to resolve agent IP %s: %w", agentIP, err)
-	}
-	for _, resolved := range ips {
-		if err := check(resolved); err != nil {
-			return fmt.Errorf("agent IP %s resolves to disallowed address: %w", agentIP, err)
-		}
-	}
-	return nil
 }
 
 // scanner is an interface that covers both *sql.Row and *sql.Rows

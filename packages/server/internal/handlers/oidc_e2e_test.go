@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -23,8 +22,8 @@ import (
 	"vaporrmm/server/internal/db"
 	httputilv "vaporrmm/server/internal/httputil"
 
-	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/gofiber/fiber/v2"
+	jwt "github.com/golang-jwt/jwt/v5"
 )
 
 // TestOIDC_E2E stands up a fake OIDC provider on httptest.Server,
@@ -42,22 +41,10 @@ import (
 // silently failing on Postgres — fires here as a hard failure on the
 // Postgres lane.
 func TestOIDC_E2E(t *testing.T) {
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/oidc_e2e_test.db")
-	}
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 	auth.JWTSecret = "oidc-e2e-jwt-secret-which-is-long-enough-for-tests"
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			db.DB.Close()
-		}
-	})
 
 	priv, pub := newRSAKey(t)
 	idp := startMockOIDC(t, priv, pub)
@@ -374,22 +361,10 @@ var _ = httputilv.SafeOutboundClient
 // as <admin email>". Codex's spec named three cases that must
 // reject (missing, false) and one that must succeed (true).
 func TestOIDC_EmailVerifiedBranches(t *testing.T) {
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/oidc_email_verified.db")
-	}
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	// Init-once DB + per-test ResetForTests; key pinned in TestMain. See the
+	// DB lifecycle invariant in federation_test.go.
+	setupHandlerDB(t)
 	auth.JWTSecret = "oidc-emailver-jwt-secret-which-is-long-enough-for-tests"
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
-	if err := db.ResetForTests(); err != nil {
-		t.Fatalf("reset: %v", err)
-	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			db.DB.Close()
-		}
-	})
 
 	priv, pub := newRSAKey(t)
 	idp := startMockOIDC(t, priv, pub)

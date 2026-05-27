@@ -261,4 +261,3 @@ func TestDeduplicateDevicesAndCreateIndex_UnderLiveWrites(t *testing.T) {
 	}
 	t.Logf("merged=%d live_inserts=%d live_conflicts=%d", merged, inserts.Load(), conflicts.Load())
 }
-

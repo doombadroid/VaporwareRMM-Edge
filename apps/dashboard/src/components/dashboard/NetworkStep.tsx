@@ -12,9 +12,9 @@
 
 import { useState } from 'react'
 import { Button } from '@/components/ui/button'
-import { CheckCircle, AlertTriangle, ExternalLink, X } from 'lucide-react'
+import { CheckCircle, AlertTriangle, ExternalLink, X, Cloud } from 'lucide-react'
 import { toast } from 'sonner'
-import api from '@/lib/api'
+import api, { federationApi, type BundlePreview } from '@/lib/api'
 
 type Mode = 'tailscale' | 'byo' | 'skip'
 
@@ -67,6 +67,10 @@ export default function NetworkStep() {
       {mode === 'tailscale' && <TailscaleConfigPanel />}
       {mode === 'byo' && <ByoPanel />}
       {mode === 'skip' && <SkipPanel />}
+
+      <div className="pt-2 border-t border-white/[0.06]">
+        <FederationPairPanel />
+      </div>
     </div>
   )
 }
@@ -328,4 +332,159 @@ function SkipPanel() {
       {!ack && <p className="text-[11px] text-white/30">Acknowledge before continuing.</p>}
     </div>
   )
+}
+
+// Pair with Vantage (F3, #22). Optional and independent of the Tailscale
+// choice above — a standalone Edge skips this entirely. Tailscale is the
+// transport federation rides on, so pairing lives at the end of the
+// network step. Settings → Federation (commit 7) shows ongoing status.
+function FederationPairPanel() {
+  const [bundleText, setBundleText] = useState('')
+  const [validating, setValidating] = useState(false)
+  const [pairing, setPairing] = useState(false)
+  const [preview, setPreview] = useState<BundlePreview | null>(null)
+  // validatedText is the exact textarea content that produced `preview`.
+  // Editing away from it clears the preview, so an operator can't validate
+  // bundle A then pair against an edited bundle B (codex rounds 3,4,5).
+  const [validatedText, setValidatedText] = useState<string | null>(null)
+  const [pairedURL, setPairedURL] = useState<string | null>(null)
+  const [error, setError] = useState('')
+
+  const parseBundle = (): unknown | null => {
+    try {
+      return JSON.parse(bundleText)
+    } catch {
+      setError('Bundle is not valid JSON — paste it exactly as Vantage issued it.')
+      return null
+    }
+  }
+
+  const validate = async () => {
+    setError('')
+    setPreview(null)
+    setValidatedText(null)
+    const text = bundleText
+    const parsed = parseBundle()
+    if (parsed === null) return
+    setValidating(true)
+    try {
+      setPreview(await federationApi.validateBundle(parsed))
+      setValidatedText(text) // remember exactly what was validated
+    } catch (e: unknown) {
+      setError(federationErr(e, 'Bundle validation failed'))
+    } finally {
+      setValidating(false)
+    }
+  }
+
+  const pair = async () => {
+    // Defense in depth: never pair against text that wasn't validated.
+    if (bundleText !== validatedText) {
+      setError('Bundle changed since validation. Please re-validate before pairing.')
+      return
+    }
+    const parsed = parseBundle()
+    if (parsed === null) return
+    setError('')
+    setPairing(true)
+    try {
+      const res = await federationApi.bootstrap(parsed)
+      setPairedURL(res.vantage_url)
+      toast.success('Paired with Vantage')
+    } catch (e: unknown) {
+      setError(federationErr(e, 'Pairing failed'))
+    } finally {
+      setPairing(false)
+    }
+  }
+
+  return (
+    <div className="rounded-xl border border-violet-500/20 bg-violet-500/[0.04] p-4 space-y-3">
+      <div className="flex items-baseline justify-between gap-3">
+        <span className="text-sm font-medium text-white flex items-center gap-2">
+          <Cloud className="w-4 h-4 text-violet-300" />
+          Federate with VaporwareRMM Vantage
+        </span>
+        <span className="text-[10px] uppercase tracking-wider font-semibold text-white/50">optional</span>
+      </div>
+      <p className="text-xs text-white/45 leading-snug">
+        Pair this Edge with an MSP Vantage instance. Required only if this Edge will be managed
+        via a central Vantage operator dashboard. Leave blank to run standalone.
+      </p>
+
+      {pairedURL ? (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.06] p-3 flex items-start gap-2">
+          <CheckCircle className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <p className="text-xs text-emerald-200/90 leading-relaxed">
+            Paired with <span className="font-mono">{pairedURL}</span>. Federation poll loop started.
+          </p>
+        </div>
+      ) : (
+        <>
+          <textarea
+            value={bundleText}
+            onChange={(e) => {
+              const v = e.target.value
+              setBundleText(v)
+              if (v !== validatedText) {
+                setPreview(null)
+                setValidatedText(null)
+              }
+            }}
+            rows={5}
+            className="w-full bg-white/[0.04] border border-white/[0.08] rounded-lg px-3 py-2 text-xs font-mono text-white placeholder:text-white/20 focus:outline-none focus:border-violet-500/40"
+            placeholder="Paste enrollment bundle from Vantage"
+            spellCheck={false}
+          />
+          {error && <p className="text-[11px] text-rose-300 leading-snug">{error}</p>}
+
+          {preview && (
+            <div className="rounded-lg border border-white/[0.06] bg-black/30 p-3 space-y-1 text-xs">
+              <p className="text-white/70">
+                Detected Vantage URL: <span className="font-mono text-white/90">{preview.vantage_url}</span>
+              </p>
+              <p className="text-white/70">
+                Tenant: <span className="font-mono text-white/90">{preview.tenant_id}</span>
+              </p>
+              <p className="text-white/70">
+                Expires in: <span className="text-white/90">{Math.max(0, Math.round(preview.expires_in_seconds / 60))} min</span>
+              </p>
+            </div>
+          )}
+
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={validate}
+              disabled={!bundleText.trim() || validating}
+              className="text-xs"
+            >
+              {validating ? 'Validating...' : 'Validate bundle'}
+            </Button>
+            {preview && bundleText === validatedText && (
+              <Button
+                size="sm"
+                onClick={pair}
+                disabled={pairing}
+                className="text-xs bg-violet-600 hover:bg-violet-500 text-white"
+              >
+                {pairing ? 'Pairing...' : 'Confirm and pair'}
+              </Button>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
+// federationErr surfaces the server's {error} body when present, falling
+// back to the transport error message.
+function federationErr(e: unknown, fallback: string): string {
+  if (typeof e === 'object' && e !== null && 'response' in e) {
+    const resp = (e as { response?: { data?: { error?: string } } }).response
+    if (resp?.data?.error) return resp.data.error
+  }
+  return e instanceof Error ? e.message : fallback
 }
