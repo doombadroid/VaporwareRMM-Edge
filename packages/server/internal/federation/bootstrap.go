@@ -182,7 +182,11 @@ func (c cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
 			"error", err)
 		flags = nil
 	}
-	args := []string{"up", "--authkey=" + authKey}
+	// --force-reauth makes the bundle's auth key actually re-authenticate
+	// this node into the bundle's tailnet even if it was already logged into
+	// a different tailnet (BYO Tailscale). Federating intentionally leaves
+	// the prior tailnet (codex round 6).
+	args := []string{"up", "--authkey=" + authKey, "--force-reauth"}
 	if hostname != "" {
 		args = append(args, "--hostname="+hostname)
 	}

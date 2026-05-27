@@ -203,7 +203,7 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 	for _, want := range []string{
-		"up", "--authkey=tskey-auth-x", "--hostname=edge-1",
+		"up", "--authkey=tskey-auth-x", "--force-reauth", "--hostname=edge-1",
 		"--ssh=true", "--accept-routes=true", "--accept-dns=false", "--shields-up=true",
 		"--operator=alice", "--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
 	} {
@@ -258,9 +258,35 @@ func TestCLITailscale_Up_TolerantOfMissingPrefs(t *testing.T) {
 	if err := ts.Up(context.Background(), "tskey-auth-x", "edge-1"); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
-	// Fallback: just up + authkey + hostname, no captured flags.
-	if len(upArgs) != 3 || upArgs[0] != "up" || !containsArg(upArgs, "--authkey=tskey-auth-x") || !containsArg(upArgs, "--hostname=edge-1") {
-		t.Errorf("expected fallback [up --authkey --hostname], got %v", upArgs)
+	// Fallback: up + authkey + force-reauth + hostname, no captured flags.
+	if len(upArgs) != 4 || upArgs[0] != "up" ||
+		!containsArg(upArgs, "--authkey=tskey-auth-x") ||
+		!containsArg(upArgs, "--force-reauth") ||
+		!containsArg(upArgs, "--hostname=edge-1") {
+		t.Errorf("expected fallback [up --authkey --force-reauth --hostname], got %v", upArgs)
+	}
+}
+
+func TestCLITailscale_Up_UsesForceReauth(t *testing.T) {
+	var upArgs []string
+	runner := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "debug" {
+			return nil, errors.New("no prefs")
+		}
+		if args[0] == "up" {
+			upArgs = append([]string(nil), args...)
+		}
+		return nil, nil
+	}
+	ts := cliTailscale{run: runner}
+	if err := ts.Up(context.Background(), "tskey-auth-z", ""); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if !containsArg(upArgs, "--force-reauth") {
+		t.Errorf("tailscale up must include --force-reauth; got %v", upArgs)
+	}
+	if !containsArg(upArgs, "--authkey=tskey-auth-z") {
+		t.Errorf("tailscale up must include the bundle auth key; got %v", upArgs)
 	}
 }
 
