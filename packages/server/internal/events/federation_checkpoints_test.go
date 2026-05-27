@@ -43,6 +43,67 @@ func TestLatestChainHead_ReturnsLatest(t *testing.T) {
 	}
 }
 
+// TestLatestChainHead_CompactionRecordHead is the forcing function for the
+// recurring "chain-head computation ignores compaction" class: when the
+// highest-seq row is a compaction record, the effective head signature is the
+// end_sig it bridges to (the last deleted row's sig), NOT the compaction
+// record's own signature. LatestChainHead must agree with loadLastAuditState,
+// or Edge attests a head sig Vantage rejects as a chain mismatch.
+func TestLatestChainHead_CompactionRecordHead(t *testing.T) {
+	setupTestDB(t)
+	for i := 0; i < 5; i++ {
+		writeRow(t, "test.row", "d")
+	}
+	// The end_sig the chain bridges to is the signature of the last
+	// (highest-seq) row before compaction.
+	var lastSig string
+	var lastTS int64
+	if err := db.DB.QueryRow(`SELECT signature, created_at FROM audit_logs WHERE tenant_id='default' ORDER BY chain_seq DESC LIMIT 1`).Scan(&lastSig, &lastTS); err != nil {
+		t.Fatalf("read last row: %v", err)
+	}
+	// Compact ALL rows so the compaction record becomes the only row, and
+	// therefore the chain head.
+	deleted, crID, err := CompactAuditChainForTenant("default", lastTS+1)
+	if err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	if deleted != 5 {
+		t.Fatalf("expected all 5 rows compacted, got %d", deleted)
+	}
+	var headAction, crOwnSig string
+	if err := db.DB.QueryRow(`SELECT action FROM audit_logs ORDER BY chain_seq DESC LIMIT 1`).Scan(&headAction); err != nil {
+		t.Fatalf("read head action: %v", err)
+	}
+	if headAction != AuditCompactionAction {
+		t.Fatalf("head action = %q, want the compaction record as head", headAction)
+	}
+	if err := db.DB.QueryRow(`SELECT signature FROM audit_logs WHERE id = ?`, crID).Scan(&crOwnSig); err != nil {
+		t.Fatalf("read CR own sig: %v", err)
+	}
+
+	seq, sig, err := LatestChainHead()
+	if err != nil {
+		t.Fatalf("LatestChainHead: %v", err)
+	}
+	if sig != lastSig {
+		t.Errorf("LatestChainHead sig = %q, want bridged end_sig %q", sig, lastSig)
+	}
+	if sig == crOwnSig {
+		t.Errorf("LatestChainHead returned the compaction record's own signature; must return the bridged end_sig")
+	}
+	if seq <= 0 {
+		t.Errorf("seq = %d, want positive", seq)
+	}
+	// Must agree with the writer's view of the head.
+	wantSig, wantSeq, err := loadLastAuditState("default")
+	if err != nil {
+		t.Fatalf("loadLastAuditState: %v", err)
+	}
+	if sig != wantSig || seq != wantSeq {
+		t.Errorf("LatestChainHead (%d,%q) disagrees with loadLastAuditState (%d,%q)", seq, sig, wantSeq, wantSig)
+	}
+}
+
 func TestRecordVantageChainCheckpoint_EmptySignature(t *testing.T) {
 	setupTestDB(t)
 	if err := RecordVantageChainCheckpoint(5, "", "poll"); err == nil {
