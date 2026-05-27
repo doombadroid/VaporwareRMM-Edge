@@ -240,7 +240,7 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 	runner := func(ctx context.Context, args ...string) ([]byte, error) {
 		switch {
 		case len(args) >= 2 && args[0] == "debug" && args[1] == "prefs":
-			return []byte(`{"RunSSH":true,"RouteAll":true,"CorpDNS":false,"ShieldsUp":true,"OperatorUser":"alice","AdvertiseRoutes":["10.0.0.0/24","0.0.0.0/0","::/0"]}`), nil
+			return []byte(`{"RunSSH":true,"RouteAll":true,"CorpDNS":false,"ShieldsUp":true,"OperatorUser":"alice","AdvertiseRoutes":["10.0.0.0/24","0.0.0.0/0","::/0"],"AdvertiseTags":["tag:edge","tag:msp"]}`), nil
 		case args[0] == "up":
 			upArgs = append([]string(nil), args...)
 			return nil, nil
@@ -255,6 +255,7 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 		"up", "--force-reauth", "--hostname=edge-1",
 		"--ssh=true", "--accept-routes=true", "--accept-dns=false", "--shields-up=true",
 		"--operator=alice", "--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
+		"--advertise-tags=tag:edge,tag:msp",
 	} {
 		if !containsArg(upArgs, want) {
 			t.Errorf("tailscale up missing %q; got %v", want, upArgs)
@@ -301,6 +302,38 @@ func TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly(t *testing.T) {
 			tc.setFalse(&p)
 			if got := flagsFromPrefs(p); !slices.Contains(got, tc.flag+"=false") {
 				t.Errorf("want %q in %v", tc.flag+"=false", got)
+			}
+		})
+	}
+}
+
+// TestFlagsFromPrefs_AllNonBooleanPreferencesEmitted is the round-8 half of
+// the "missed Tailscale preference" forcing function: every NON-boolean
+// preference (string/slice/derived-presence) must be re-emitted when set, or
+// it silently reverts on --force-reauth. Together with the boolean test
+// (round 7) it covers the full preference surface flagsFromPrefs emits.
+// Adding a non-boolean preference REQUIRES a row here.
+//
+// netfilter-mode/auto-update/stateful-filtering are intentionally absent:
+// flagsFromPrefs deliberately does NOT emit them (see its doc comment), so
+// they have no row.
+func TestFlagsFromPrefs_AllNonBooleanPreferencesEmitted(t *testing.T) {
+	cases := []struct {
+		name     string
+		setPref  func(*tailscalePrefs)
+		wantFlag string
+	}{
+		{"operator", func(p *tailscalePrefs) { p.OperatorUser = "ops" }, "--operator=ops"},
+		{"advertise_routes", func(p *tailscalePrefs) { p.AdvertiseRoutes = []string{"10.0.0.0/24"} }, "--advertise-routes=10.0.0.0/24"},
+		{"advertise_exit_node", func(p *tailscalePrefs) { p.AdvertiseRoutes = []string{"0.0.0.0/0"} }, "--advertise-exit-node"},
+		{"advertise_tags", func(p *tailscalePrefs) { p.AdvertiseTags = []string{"tag:edge", "tag:msp"} }, "--advertise-tags=tag:edge,tag:msp"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var p tailscalePrefs
+			tc.setPref(&p)
+			if got := flagsFromPrefs(p); !slices.Contains(got, tc.wantFlag) {
+				t.Errorf("want %q in flagsFromPrefs output, got %v", tc.wantFlag, got)
 			}
 		})
 	}

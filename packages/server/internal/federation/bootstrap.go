@@ -326,6 +326,7 @@ type tailscalePrefs struct {
 	NoSNAT          bool     `json:"NoSNAT"`    // --snat-subnet-routes (INVERTED: flag = !NoSNAT)
 	OperatorUser    string   `json:"OperatorUser"`
 	AdvertiseRoutes []string `json:"AdvertiseRoutes"`
+	AdvertiseTags   []string `json:"AdvertiseTags"` // --advertise-tags (ACL tags)
 }
 
 // captureExistingTailscaleFlags reads the Edge's current Tailscale prefs
@@ -347,15 +348,18 @@ func captureExistingTailscaleFlags(ctx context.Context, run func(ctx context.Con
 // are emitted EXPLICITLY (--flag=true/false), never by omission: several
 // Tailscale bool prefs default to true (notably --accept-dns), so omitting
 // the flag when the recorded value is false would silently flip the Edge
-// back to the default on re-join (codex round-2 #1). String/presence flags
-// (--operator, --advertise-routes, --advertise-exit-node) keep
-// emit-when-set semantics.
+// back to the default on re-join (codex round-2 #1). String/slice/presence
+// flags (--operator, --advertise-routes, --advertise-exit-node,
+// --advertise-tags) keep emit-when-set semantics.
 //
 // Adding a Tailscale preference: add the field to tailscalePrefs (JSON name
-// per tailscale ipn.Prefs), emit it here, and add it to
-// TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly — that test is
-// the forcing function that fails CI if a struct boolean isn't emitted both
-// ways, closing the recurring "missed preference" class (codex round 7).
+// per tailscale ipn.Prefs), emit it here, and add it to the matching forcing
+// test — which fails CI if a struct field isn't emitted, closing the
+// recurring "missed preference" class:
+//   - boolean prefs → TestFlagsFromPrefs_AllBooleanPreferencesEmittedExplicitly
+//     (round 7): asserts both =true and =false are emitted.
+//   - string/slice prefs → TestFlagsFromPrefs_AllNonBooleanPreferencesEmitted
+//     (round 8): asserts the flag is emitted when the pref is set.
 //
 // Deliberately NOT replayed, to avoid breaking `tailscale up` for real
 // operators (worse than a reset preference):
@@ -378,6 +382,11 @@ func flagsFromPrefs(p tailscalePrefs) []string {
 	}
 	if p.OperatorUser != "" {
 		flags = append(flags, "--operator="+p.OperatorUser)
+	}
+	// ACL tags decide what this node may reach; dropping them on re-auth
+	// silently changes the Edge's permissions (codex round 8 #3).
+	if len(p.AdvertiseTags) > 0 {
+		flags = append(flags, "--advertise-tags="+strings.Join(p.AdvertiseTags, ","))
 	}
 	// Advertising as an exit node is sugar for advertising the default
 	// routes; split them out so we re-pass --advertise-exit-node plus any
