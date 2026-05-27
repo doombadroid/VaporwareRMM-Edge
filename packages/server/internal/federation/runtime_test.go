@@ -202,6 +202,38 @@ func TestRuntime_TokenPersistError_StopsPolling(t *testing.T) {
 	}
 }
 
+func TestStartRuntime_PublishesAfterStartAndStopClears(t *testing.T) {
+	var polled int32
+	h := func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&polled, 1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
+			"commands":                  []any{},
+			"new_edge_token":            nil,
+			"next_poll_after_seconds":   0,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "edgesig"}, &memCheckpoint{})
+	t.Cleanup(Stop)
+
+	rt := startRuntime(c, 15*time.Millisecond)
+	if currentRuntime() != rt {
+		t.Fatal("startRuntime did not publish the runtime singleton")
+	}
+	// The published runtime must actually be polling — i.e. Start ran before
+	// it was published, so a concurrent Stop can't miss it (codex round 3).
+	if !waitFor(t, 2*time.Second, func() bool { return atomic.LoadInt32(&polled) > 0 }) {
+		t.Fatal("published runtime is not polling; Start did not run before publish")
+	}
+	Stop()
+	if currentRuntime() != nil {
+		t.Error("Stop did not clear the runtime singleton")
+	}
+}
+
 func TestRuntime_SendEvent(t *testing.T) {
 	var gotAuth string
 	var gotBody []byte

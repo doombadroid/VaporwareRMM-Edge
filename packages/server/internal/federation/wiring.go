@@ -107,13 +107,20 @@ var (
 func startRuntime(client *Client, interval time.Duration) *Runtime {
 	rt := NewRuntime(client, interval)
 	fedMu.Lock()
-	old := fedRuntime
-	fedRuntime = rt
-	fedMu.Unlock()
-	if old != nil {
-		old.Stop()
+	defer fedMu.Unlock()
+	// Hold fedMu across the whole sequence and publish fedRuntime only AFTER
+	// Start. Otherwise a concurrent Stop() could observe the new runtime
+	// before it's started (running=false), no-op against it, and let this
+	// Start() leak the poll goroutine (codex round 3). Start() only launches
+	// a goroutine (non-blocking), so holding the lock here is cheap; the
+	// only blocking step is old.Stop(), whose poll goroutine never touches
+	// fedMu, so no deadlock. (Lock ordering: handler bootstrapMu → fedMu;
+	// nothing acquires fedMu then bootstrapMu, so no deadlock there either.)
+	if fedRuntime != nil {
+		fedRuntime.Stop()
 	}
 	rt.Start(context.Background())
+	fedRuntime = rt
 	return rt
 }
 
@@ -144,10 +151,10 @@ func MaybeStart(edgeVersion string) {
 // Stop halts the process-wide federation runtime (called on shutdown).
 func Stop() {
 	fedMu.Lock()
-	rt := fedRuntime
-	fedMu.Unlock()
-	if rt != nil {
-		rt.Stop()
+	defer fedMu.Unlock()
+	if fedRuntime != nil {
+		fedRuntime.Stop()
+		fedRuntime = nil
 	}
 }
 
