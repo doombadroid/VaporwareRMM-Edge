@@ -496,6 +496,51 @@ func TestBootstrap_EmptyTailscaleIP_FailsBeforeRegister(t *testing.T) {
 	}
 }
 
+// persistFailButStoredTokenStore simulates a post-rename persist failure:
+// the token file is on disk (Set recorded it) but Set still returns an error
+// (e.g. parent-dir fsync failed after the rename).
+type persistFailButStoredTokenStore struct {
+	tok     string
+	cleared bool
+}
+
+func (s *persistFailButStoredTokenStore) Set(t string, _ time.Time) error {
+	s.tok = t // file is on disk
+	return errors.New("dir fsync failed after rename")
+}
+func (s *persistFailButStoredTokenStore) Get() (string, time.Time, error) {
+	if s.cleared || s.tok == "" {
+		return "", time.Time{}, ErrNoToken
+	}
+	return s.tok, time.Now().Add(time.Hour), nil
+}
+func (s *persistFailButStoredTokenStore) Clear() error { s.cleared = true; s.tok = ""; return nil }
+
+func TestBootstrap_PostRenameTokenPersistFailure_ClearsState(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e1", "edge_token": "vet_floating",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	store := &persistFailButStoredTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, &fakeTailscale{id: "n", ip: "100.64.0.1"}, store, srv.Client(), &audited, &started)
+
+	err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if err == nil {
+		t.Fatal("expected a token-persist error")
+	}
+	if !store.cleared {
+		t.Error("token store not cleared after post-rename persist failure; the already-paired guard would block a retry")
+	}
+	if _, _, gerr := store.Get(); !errors.Is(gerr, ErrNoToken) {
+		t.Errorf("token still present after cleanup; Get err=%v", gerr)
+	}
+	if started != nil {
+		t.Error("runtime started despite persist failure")
+	}
+}
+
 func TestBootstrap_TailnetJoinFailure_NoRegister(t *testing.T) {
 	// If the tailnet join fails, registration must not be attempted.
 	srv := registerMock(t, http.StatusOK, map[string]any{"edge_id": "x", "edge_token": "vet_x", "token_expires_at": 1, "poll_interval_seconds": 15})

@@ -425,6 +425,18 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 				"expires_at", tpe.ExpiresAt,
 				"remediation", "revoke and reissue the enrollment at Vantage; the floating token is intentionally redacted and unrecoverable from logs",
 				"error", tpe.Err)
+			// The token file may be on disk (e.g. parent-dir fsync failed
+			// AFTER the rename) even though Set errored. Best-effort Clear so
+			// the already-paired guard (round 6) doesn't block a re-pair
+			// (codex round 6). config/JWT aren't written this early, but
+			// remove them defensively.
+			if clearErr := d.tokenStore.Clear(); clearErr != nil {
+				slog.Error("federation bootstrap: token persist failed AND cleanup failed; manual cleanup may be required",
+					"clear_error", clearErr,
+					"remediation", "remove /etc/vaporrmm/federation_token.json before retrying")
+			}
+			_ = os.Remove(d.configPath)
+			_ = os.Remove(d.jwtKeyPath)
 			return fmt.Errorf("federation bootstrap: token persist failed after registration: %w", err)
 		}
 		// Tailnet already joined; registration failed. Loud, no auto-leave.
