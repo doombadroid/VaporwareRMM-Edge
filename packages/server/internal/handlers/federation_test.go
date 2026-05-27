@@ -239,9 +239,15 @@ func TestBootstrapHandler_RejectsConcurrentInvocation(t *testing.T) {
 		return nil
 	}
 
-	app := fiber.New()
-	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
-	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
+	// Separate app instances per goroutine: fiber's app.Test is not safe to
+	// call concurrently on one app. The mutex under test (bootstrapMu) is
+	// process-global, so two apps still contend for it.
+	mkApp := func() *fiber.App {
+		a := fiber.New()
+		a.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+		a.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
+		return a
+	}
 	body := validBundleJSON(t)
 	mkReq := func() *http.Request {
 		r := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(body))
@@ -252,13 +258,13 @@ func TestBootstrapHandler_RejectsConcurrentInvocation(t *testing.T) {
 	// First call acquires the lock and blocks inside federationBootstrap.
 	done1 := make(chan int, 1)
 	go func() {
-		resp, _ := app.Test(mkReq(), -1)
+		resp, _ := mkApp().Test(mkReq(), -1)
 		done1 <- resp.StatusCode
 	}()
 	<-entered
 
 	// Second, concurrent call must be rejected immediately.
-	resp2, err := app.Test(mkReq(), -1)
+	resp2, err := mkApp().Test(mkReq(), -1)
 	if err != nil {
 		t.Fatalf("app.Test: %v", err)
 	}
