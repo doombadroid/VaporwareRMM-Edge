@@ -84,7 +84,7 @@ func bootstrapTestDeps(t *testing.T, ts tailscaleJoiner, store TokenStore, hc *h
 		configPath:  filepath.Join(dir, "federation.json"),
 		jwtKeyPath:  filepath.Join(dir, "jwt.enc"),
 		auditPaired: func(edgeID, vantageURL string) { *audited = true },
-		startLoop:   func(c *Client) { *started = c },
+		startLoop:   func(c *Client, _ time.Duration) { *started = c },
 	}
 }
 
@@ -346,6 +346,57 @@ func TestBootstrap_TokenPersistFailure_DoesNotLogPlaintextToken(t *testing.T) {
 	}
 	if !strings.Contains(logs, "token_hash") {
 		t.Errorf("log should include a token_hash field; got:\n%s", logs)
+	}
+}
+
+func intervalCaptureDeps(t *testing.T, srv *httptest.Server, got *time.Duration) bootstrapDeps {
+	t.Helper()
+	dir := t.TempDir()
+	return bootstrapDeps{
+		ts:          &fakeTailscale{id: "n", ip: "100.64.0.1"},
+		tokenStore:  &memTokenStore{},
+		httpClient:  srv.Client(),
+		hostname:    func() (string, error) { return "edge", nil },
+		edgeVersion: "0.1.0",
+		configPath:  filepath.Join(dir, "federation.json"),
+		jwtKeyPath:  filepath.Join(dir, "jwt.enc"),
+		auditPaired: func(string, string) {},
+		startLoop:   func(_ *Client, iv time.Duration) { *got = iv },
+	}
+}
+
+func TestBootstrap_HonorsRegisteredPollInterval(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e1", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 60,
+	})
+	var got time.Duration
+	if err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), intervalCaptureDeps(t, srv, &got)); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if got != 60*time.Second {
+		t.Errorf("forwarded interval = %v, want 60s", got)
+	}
+	if rt := NewRuntime(nil, got); rt.interval != 60*time.Second {
+		t.Errorf("runtime interval = %v, want 60s (Vantage-assigned)", rt.interval)
+	}
+}
+
+func TestBootstrap_FallsBackToDefaultWhenIntervalZero(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e1", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 0,
+	})
+	var got time.Duration = -1
+	if err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), intervalCaptureDeps(t, srv, &got)); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if got != 0 {
+		t.Errorf("forwarded interval = %v, want 0 (Vantage unset)", got)
+	}
+	// NewRuntime maps 0 → DefaultPollInterval, so the loop never polls at 0.
+	if rt := NewRuntime(nil, got); rt.interval != DefaultPollInterval {
+		t.Errorf("runtime interval = %v, want default %v", rt.interval, DefaultPollInterval)
 	}
 }
 
