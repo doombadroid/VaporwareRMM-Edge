@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -220,6 +221,62 @@ func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if body.Code != "vantage_rate_limited" {
 		t.Errorf("code = %q, want vantage_rate_limited", body.Code)
+	}
+}
+
+// TestBootstrapHandler_RejectsConcurrentInvocation verifies a second
+// bootstrap while one is in flight gets 409 bootstrap_in_flight rather than
+// interleaving (codex round-5 #2).
+func TestBootstrapHandler_RejectsConcurrentInvocation(t *testing.T) {
+	setupHandlerDB(t)
+	orig := federationBootstrap
+	t.Cleanup(func() { federationBootstrap = orig })
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	federationBootstrap = func(ctx context.Context, b federation.EnrollmentBundle, ver string) error {
+		close(entered) // we hold the mutex now
+		<-release      // block so a concurrent call collides
+		return nil
+	}
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
+	body := validBundleJSON(t)
+	mkReq := func() *http.Request {
+		r := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		return r
+	}
+
+	// First call acquires the lock and blocks inside federationBootstrap.
+	done1 := make(chan int, 1)
+	go func() {
+		resp, _ := app.Test(mkReq(), -1)
+		done1 <- resp.StatusCode
+	}()
+	<-entered
+
+	// Second, concurrent call must be rejected immediately.
+	resp2, err := app.Test(mkReq(), -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp2.StatusCode != fiber.StatusConflict {
+		t.Fatalf("concurrent bootstrap status = %d, want 409", resp2.StatusCode)
+	}
+	var b2 struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp2.Body).Decode(&b2)
+	if b2.Code != "bootstrap_in_flight" {
+		t.Errorf("code = %q, want bootstrap_in_flight", b2.Code)
+	}
+
+	// Release the first call; it must succeed.
+	close(release)
+	if code := <-done1; code != fiber.StatusOK {
+		t.Errorf("first bootstrap status = %d, want 200", code)
 	}
 }
 

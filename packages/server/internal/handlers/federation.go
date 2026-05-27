@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
 
 	"vaporrmm/server/internal/auth"
@@ -59,10 +60,25 @@ func RegisterFederationRoutes(api fiber.Router, cfg Config, serverCtx context.Co
 // tests can substitute a stub.
 var federationBootstrap = federation.Bootstrap
 
+// bootstrapMu serializes /federation/bootstrap. Edge is single-process
+// (#22 Q10), so a process-local mutex is sufficient; a concurrent call gets
+// 409 immediately rather than queueing behind a multi-second pair.
+var bootstrapMu sync.Mutex
+
 // bootstrapHandlerFunc handles POST /federation/bootstrap: consume the
 // bundle and pair (join tailnet, register, persist token, start poll loop).
 func bootstrapHandlerFunc(cfg Config, serverCtx context.Context) fiber.Handler {
 	return func(c *fiber.Ctx) error {
+		// Reject (not queue) a concurrent bootstrap so two pairs can't
+		// interleave their token+config writes (codex round-5 #2).
+		if !bootstrapMu.TryLock() {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error": "another bootstrap is in flight; wait for it to finish or retry",
+				"code":  "bootstrap_in_flight",
+			})
+		}
+		defer bootstrapMu.Unlock()
+
 		var bundle federation.EnrollmentBundle
 		if err := c.BodyParser(&bundle); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "invalid bundle JSON"})
