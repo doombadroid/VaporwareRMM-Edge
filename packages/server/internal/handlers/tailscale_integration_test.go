@@ -14,12 +14,12 @@ import (
 // TestTailscale_FullValidateConnectGetRoundTrip exercises the
 // happy-path operator flow end-to-end against the handler layer:
 //
-//   1. validate (no persistence)
-//   2. connect (persist + audit)
-//   3. GET /connection (super-admin shape, then tenant shape)
-//   4. GET /devices
-//   5. rotate (same-tailnet) → verify rotated_at populated
-//   6. disconnect
+//  1. validate (no persistence)
+//  2. connect (persist + audit)
+//  3. GET /connection (super-admin shape, then tenant shape)
+//  4. GET /devices
+//  5. rotate (same-tailnet) → verify rotated_at populated
+//  6. disconnect
 //
 // Server unit tests (tailscale_test.go) cover each handler in
 // isolation. This test pins the contract between them so a future

@@ -23,8 +23,8 @@ import (
 	"vaporrmm/server/internal/db"
 	httputilv "vaporrmm/server/internal/httputil"
 
-	jwt "github.com/golang-jwt/jwt/v5"
 	"github.com/gofiber/fiber/v2"
+	jwt "github.com/golang-jwt/jwt/v5"
 )
 
 // TestOIDC_E2E stands up a fake OIDC provider on httptest.Server,

@@ -19,7 +19,7 @@ func TestInMemoryLimiter_PrunesExpiredBuckets(t *testing.T) {
 	// 50 live buckets (windowStart recent).
 	const totalExpired = 100
 	const totalLive = 50
-	pastWindowStart := int64(1)                                                // long ago
+	pastWindowStart := int64(1)                                               // long ago
 	liveWindowStart := int64(1) + conflictWebhookWindowSeconds*0 + 1000000000 // arbitrary recent
 
 	conflictWebhookMu.Lock()

@@ -24,14 +24,6 @@ import (
 	"github.com/gofiber/websocket/v2"
 )
 
-// wsClientSendBuf is the per-connection outbound queue depth. A slow
-// reader fills the buffer, after which we drop messages with a log
-// rather than block every other client. 64 is large enough that a
-// burst of dashboard activity (a fleet-wide patch run, a bulk command)
-// doesn't drop on a healthy client; small enough that one stuck
-// connection only loses ~1MB of messages before we cut its losses.
-const wsClientSendBuf = 64
-
 // WSClientInfo holds metadata for a connected WebSocket client plus a
 // bounded outbound queue. Each client has a goroutine (started by the
 // /ws upgrade handler) that drains Send and writes to the conn. The
@@ -59,7 +51,7 @@ var (
 // future "system notification" feature should be a new function with tenant
 // scoping built in, not a revival of WSBroadcastMessage.
 type wsEnvelope struct {
-	Kind     string          `json:"k"`           // "filtered"
+	Kind     string          `json:"k"` // "filtered"
 	TenantID string          `json:"t,omitempty"`
 	OwnerID  string          `json:"o,omitempty"`
 	Payload  json.RawMessage `json:"p"`
@@ -469,7 +461,7 @@ func AdvanceConflictWebhookWindowStartForTests(tenantID, deviceID string, deltaS
 // pointers are concurrency-safe to swap before the test sends any
 // request because no concurrent webhook is in flight at that point.
 var (
-	webhookHostValidator = httputil.RejectPrivateHost
+	webhookHostValidator  = httputil.RejectPrivateHost
 	webhookOutboundClient = httputil.SafeOutboundClient
 )
 

@@ -160,8 +160,8 @@ func DeduplicateDevicesAndCreateIndex() (int, error) {
 }
 
 // matchKey produces a WHERE clause + args that match a single dedup
-// key. mac_address NULL and '' are equivalent for the purpose of
-// dedup, so we use COALESCE on read.
+// key. mac_address NULL and the empty string are equivalent for the
+// purpose of dedup, so we use COALESCE on read.
 func matchKey(k struct{ tenant, host, mac string }) (string, []interface{}) {
 	return `tenant_id = ? AND hostname = ? AND COALESCE(mac_address, '') = ?`, []interface{}{k.tenant, k.host, k.mac}
 }
