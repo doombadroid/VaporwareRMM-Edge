@@ -154,6 +154,10 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 		case errors.Is(err, ErrVantageUnreachable):
 			// Expected and routine — Vantage outages must not spam logs.
 			slog.Info("federation poll: vantage unreachable; operating standalone", "error", err)
+		case errors.Is(err, ErrProtocolViolation):
+			// Vantage broke the contract (e.g. missing chain head). Loud,
+			// surfaced via LastError; keep polling in case Vantage recovers.
+			slog.Error("federation poll: vantage protocol violation", "error", err)
 		case errors.Is(err, ErrTokenExpired), errors.Is(err, ErrTokenRotatedConcurrently):
 			// Not routine: federation is broken until the operator
 			// re-pairs with a fresh enrollment bundle.

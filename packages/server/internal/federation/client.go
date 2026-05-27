@@ -198,6 +198,9 @@ var (
 	// token (the handler maps it to 500). *TokenPersistError matches it
 	// via errors.Is.
 	ErrTokenPersistFailed = errors.New("federation: token persist failed")
+	// ErrProtocolViolation is returned when Vantage's response breaks the F2
+	// contract — e.g. a 200 poll response with no audit_chain_head.
+	ErrProtocolViolation = errors.New("federation: vantage protocol violation")
 )
 
 // VersionRefusedError carries Vantage's version-refusal detail (426).
@@ -366,6 +369,13 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 		if derr := json.Unmarshal(body, &resp); derr != nil {
 			return PollResponse{}, fmt.Errorf("federation: poll: decode response: %w", derr)
 		}
+		// Vantage guarantees a non-empty chain head in every poll response
+		// (F2 contract). A missing one is a protocol violation — version
+		// skew or a Vantage bug — and accepting it silently would let
+		// cross-attestation proceed without an anchor (codex round 5).
+		if resp.AuditChainHead.Seq <= 0 || resp.AuditChainHead.Signature == "" {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing audit_chain_head", ErrProtocolViolation)
+		}
 		// Atomic-persist contract (F2): the old token is dead the
 		// instant Vantage issued the new one. Persist before returning
 		// so no subsequent request uses the stale token.
@@ -376,10 +386,9 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 				}
 			}
 		}
-		// Record Vantage's chain head (cross-attestation). Guard on a
-		// real head so we never feed the recorder a 0/empty value it
-		// would reject; Vantage's chain is seeded, so this is defensive.
-		if c.checkpoint != nil && resp.AuditChainHead.Seq > 0 && resp.AuditChainHead.Signature != "" {
+		// Record Vantage's chain head (cross-attestation). Guaranteed
+		// non-empty by the protocol-violation check above.
+		if c.checkpoint != nil {
 			if rerr := c.checkpoint.RecordVantageChainCheckpoint(
 				resp.AuditChainHead.Seq, resp.AuditChainHead.Signature, "poll"); rerr != nil {
 				return PollResponse{}, fmt.Errorf("federation: poll: record checkpoint: %w", rerr)

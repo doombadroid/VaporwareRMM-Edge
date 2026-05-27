@@ -332,6 +332,36 @@ func TestPoll_NetworkError_Unreachable(t *testing.T) {
 
 // ---- PushEvents ----
 
+func TestPoll_RejectsResponseWithoutChainHead(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	cp := &memCheckpoint{}
+	c, _ := newTestClient(t, statusHandler(http.StatusOK,
+		`{"vantage_version":"0.1.0","audit_chain_head":{"seq":0,"signature":""},"commands":[],"new_edge_token":null,"next_poll_after_seconds":15,"min_required_edge_version":"0.1.0"}`),
+		ts, &memChainHead{seq: 1, sig: "s"}, cp)
+	_, err := c.Poll(context.Background())
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+	if len(cp.snapshot()) != 0 {
+		t.Errorf("checkpoint must NOT be recorded on protocol violation")
+	}
+}
+
+func TestPoll_RejectsResponseWithEmptySignature(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	cp := &memCheckpoint{}
+	c, _ := newTestClient(t, statusHandler(http.StatusOK,
+		`{"vantage_version":"0.1.0","audit_chain_head":{"seq":42,"signature":""},"commands":[],"new_edge_token":null,"next_poll_after_seconds":15,"min_required_edge_version":"0.1.0"}`),
+		ts, &memChainHead{seq: 1, sig: "s"}, cp)
+	_, err := c.Poll(context.Background())
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+	if len(cp.snapshot()) != 0 {
+		t.Errorf("checkpoint must NOT be recorded")
+	}
+}
+
 func TestPushEvents_HappyPath(t *testing.T) {
 	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
 	var gotAuth string
