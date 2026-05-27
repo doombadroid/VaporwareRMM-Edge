@@ -67,7 +67,32 @@ func TestRuntime_PollsOnSchedule(t *testing.T) {
 
 func TestRuntime_PollErrorDoesNotKillLoop(t *testing.T) {
 	var n int64
-	// Always 401 (token expired): the loop must keep retrying, not die.
+	// Persistent 5xx (transient/unexpected server error): the loop must keep
+	// retrying, not die. (401 and token-persist are TERMINAL — covered by
+	// TestRuntime_PermanentTokenRejection_StopsPolling etc.)
+	h := func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&n, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"vantage boom"}`))
+	}
+	c, _ := runtimeClient(t, h)
+	rt := NewRuntime(c, 15*time.Millisecond)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool { return atomic.LoadInt64(&n) >= 3 }) {
+		t.Fatalf("loop stopped retrying after transient errors; polls=%d", atomic.LoadInt64(&n))
+	}
+	if rt.IsConnected() {
+		t.Errorf("IsConnected = true despite persistent errors")
+	}
+	if rt.RecoveryRequired() {
+		t.Errorf("a transient 5xx must NOT trip terminal recovery state")
+	}
+}
+
+func TestRuntime_PermanentTokenRejection_StopsPolling(t *testing.T) {
+	var n int64
 	h := func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt64(&n, 1)
 		w.WriteHeader(http.StatusUnauthorized)
@@ -78,14 +103,30 @@ func TestRuntime_PollErrorDoesNotKillLoop(t *testing.T) {
 	rt.Start(context.Background())
 	defer rt.Stop()
 
-	if !waitFor(t, 2*time.Second, func() bool { return atomic.LoadInt64(&n) >= 3 }) {
-		t.Fatalf("loop stopped retrying after errors; polls=%d", atomic.LoadInt64(&n))
+	if !waitFor(t, 2*time.Second, func() bool { return rt.RecoveryRequired() }) {
+		t.Fatal("expected RecoveryRequired after a permanent 401")
 	}
-	if rt.IsConnected() {
-		t.Errorf("IsConnected = true despite persistent 401s")
+	after := atomic.LoadInt64(&n)
+	time.Sleep(90 * time.Millisecond) // would be ~6 polls at 15ms if still looping
+	if got := atomic.LoadInt64(&n); got != after {
+		t.Errorf("kept polling after permanent 401: %d -> %d", after, got)
 	}
-	if err, _ := rt.LastError(); err == nil {
-		t.Errorf("LastError nil despite persistent failures")
+}
+
+func TestRuntime_ConcurrentRotation_StopsPolling(t *testing.T) {
+	var n int64
+	h := func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&n, 1)
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"token rotated concurrently","code":"token_concurrently_rotated"}`))
+	}
+	c, _ := runtimeClient(t, h)
+	rt := NewRuntime(c, 15*time.Millisecond)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool { return rt.RecoveryRequired() }) {
+		t.Fatal("expected RecoveryRequired after a concurrent-rotation 401")
 	}
 }
 

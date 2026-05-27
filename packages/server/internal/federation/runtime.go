@@ -138,6 +138,17 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 			r.setRecoveryRequired()
 			return r.interval
 		}
+		// A 401 (expired/unknown token, or replaced by concurrent rotation)
+		// is also terminal: the bearer is permanently invalid, so polling
+		// forever is futile. Stop and require a manual re-pair (codex round
+		// 6), mirroring the TokenPersistError path above.
+		if errors.Is(err, ErrTokenExpired) || errors.Is(err, ErrTokenRotatedConcurrently) {
+			slog.Error("federation: edge token rejected by Vantage; manual recovery required",
+				"error", err,
+				"remediation", "the bearer token is permanently invalid (expired, revoked, or replaced by concurrent rotation); re-pair Edge with a fresh enrollment bundle")
+			r.setRecoveryRequired()
+			return r.interval
+		}
 		// Honor the server's backoff signal: a 429 carries Retry-After,
 		// which we wait out instead of hammering Vantage at the base
 		// interval and prolonging the disconnection (codex round-1 #5).
@@ -158,10 +169,6 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 			// Vantage broke the contract (e.g. missing chain head). Loud,
 			// surfaced via LastError; keep polling in case Vantage recovers.
 			slog.Error("federation poll: vantage protocol violation", "error", err)
-		case errors.Is(err, ErrTokenExpired), errors.Is(err, ErrTokenRotatedConcurrently):
-			// Not routine: federation is broken until the operator
-			// re-pairs with a fresh enrollment bundle.
-			slog.Warn("federation poll: token rejected; re-pair this Edge with a fresh enrollment bundle", "error", err)
 		case errors.Is(err, ErrVersionTooOld):
 			slog.Warn("federation poll: this Edge version is below Vantage's minimum; upgrade required", "error", err)
 		default:
