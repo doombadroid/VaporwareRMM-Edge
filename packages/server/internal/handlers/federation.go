@@ -163,6 +163,10 @@ func bootstrapErrStatus(err error) (int, string) {
 		// exceeded its deadline. (context.Canceled from server shutdown is
 		// handled in the handler before this, as server_shutting_down.)
 		return fiber.StatusGatewayTimeout, "bootstrap_timeout"
+	case errors.Is(err, federation.ErrProtocolViolation):
+		// 502: Vantage (upstream) sent a malformed/contract-violating
+		// response (e.g. registration without an edge_token; codex round 6).
+		return fiber.StatusBadGateway, "vantage_protocol_violation"
 	default:
 		return fiber.StatusInternalServerError, "internal_error"
 	}

@@ -199,6 +199,51 @@ func TestRegister_429_RateLimited(t *testing.T) {
 	}
 }
 
+func registerOK(edgeID, edgeToken string, expiresAt int64) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"edge_id": edgeID, "edge_token": edgeToken,
+			"token_expires_at": expiresAt, "poll_interval_seconds": 15,
+		})
+	}
+}
+
+func TestClient_Register_RejectsEmptyToken(t *testing.T) {
+	ts := &memTokenStore{}
+	c, _ := newTestClient(t, registerOK("e123", "", time.Now().Add(time.Hour).Unix()), ts, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "vrt_x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+	if _, calls := ts.snapshot(); calls != 0 {
+		t.Errorf("TokenStore.Set must not be called on empty edge_token (calls=%d)", calls)
+	}
+}
+
+func TestClient_Register_RejectsMissingEdgeID(t *testing.T) {
+	ts := &memTokenStore{}
+	c, _ := newTestClient(t, registerOK("", "vet_abc", time.Now().Add(time.Hour).Unix()), ts, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "vrt_x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+	if _, calls := ts.snapshot(); calls != 0 {
+		t.Errorf("TokenStore.Set must not be called on missing edge_id (calls=%d)", calls)
+	}
+}
+
+func TestClient_Register_RejectsExpiredToken(t *testing.T) {
+	ts := &memTokenStore{}
+	c, _ := newTestClient(t, registerOK("e123", "vet_abc", time.Now().Add(-time.Hour).Unix()), ts, &memChainHead{}, &memCheckpoint{})
+	_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "vrt_x", EdgeVersion: "0.1.0"})
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+	if _, calls := ts.snapshot(); calls != 0 {
+		t.Errorf("TokenStore.Set must not be called on already-expired token (calls=%d)", calls)
+	}
+}
+
 // ---- Poll ----
 
 func TestPoll_HappyPath_NoRotation(t *testing.T) {

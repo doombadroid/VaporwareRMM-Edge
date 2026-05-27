@@ -112,6 +112,7 @@ func TestBootstrapErrStatus_AllKnownErrorsClassified(t *testing.T) {
 		{"rate_limited_struct", &federation.RateLimitedError{RetryAfter: 30 * time.Second}, fiber.StatusServiceUnavailable, "vantage_rate_limited"},
 		{"vantage_unreachable", federation.ErrVantageUnreachable, fiber.StatusServiceUnavailable, "vantage_unreachable"},
 		{"deadline_exceeded", context.DeadlineExceeded, fiber.StatusGatewayTimeout, "bootstrap_timeout"},
+		{"protocol_violation", fmt.Errorf("bootstrap: %w", federation.ErrProtocolViolation), fiber.StatusBadGateway, "vantage_protocol_violation"},
 		{"unexpected_internal", errors.New("boom"), fiber.StatusInternalServerError, "internal_error"},
 	}
 	for _, tc := range cases {
@@ -140,6 +141,7 @@ func TestBootstrapErrStatus_AllExportedSentinelsCovered(t *testing.T) {
 		federation.ErrTokenPersistFailed,
 		federation.ErrRateLimited,
 		federation.ErrVantageUnreachable,
+		federation.ErrProtocolViolation,
 		// Poll/events-only sentinels (ErrTokenExpired,
 		// ErrTokenRotatedConcurrently) cannot surface from Bootstrap and
 		// are intentionally excluded.

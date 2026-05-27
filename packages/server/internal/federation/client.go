@@ -324,6 +324,19 @@ func (c *Client) Register(ctx context.Context, req RegisterRequest) (RegisterRes
 		if derr := json.Unmarshal(body, &resp); derr != nil {
 			return RegisterResponse{}, fmt.Errorf("federation: register: decode response: %w", derr)
 		}
+		// Validate before persisting: a 200 with an empty edge_token would
+		// persist "" (FileTokenStore accepts it), then every request omits
+		// the Authorization header and 401s — with the enrollment token
+		// already consumed, the operator is stuck (codex round 6).
+		if resp.EdgeID == "" {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response missing edge_id", ErrProtocolViolation)
+		}
+		if resp.EdgeToken == "" {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response missing edge_token", ErrProtocolViolation)
+		}
+		if resp.TokenExpiresAt <= time.Now().Unix() {
+			return RegisterResponse{}, fmt.Errorf("%w: registration response token already expired (expires_at=%d)", ErrProtocolViolation, resp.TokenExpiresAt)
+		}
 		if serr := c.tokenStore.Set(resp.EdgeToken, time.Unix(resp.TokenExpiresAt, 0)); serr != nil {
 			return resp, &TokenPersistError{NewToken: resp.EdgeToken, ExpiresAt: resp.TokenExpiresAt, Err: serr}
 		}
