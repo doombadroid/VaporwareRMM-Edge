@@ -86,16 +86,34 @@ func ValidateBundle(b EnrollmentBundle) (BundlePreview, error) {
 	}, nil
 }
 
+// validateVantageURL requires a bare HTTPS origin (scheme + host[:port]).
+// It rejects embedded credentials (which would be persisted to
+// federation.json and surfaced via /federation/network), and any
+// path/query/fragment (Client.post appends "/api/edge/..." to this URL, so
+// a path would misroute every request). Errors wrap ErrBundleValidation so
+// bootstrapErrStatus maps them to 400 (codex rounds 3,4).
 func validateVantageURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return fmt.Errorf("vantage_url is not parseable: %w", err)
+		return fmt.Errorf("%w: vantage_url is not parseable: %v", ErrBundleValidation, err)
 	}
 	if u.Scheme != "https" {
-		return fmt.Errorf("vantage_url must be https, got %q", u.Scheme)
+		return fmt.Errorf("%w: vantage_url must be https, got %q", ErrBundleValidation, u.Scheme)
 	}
 	if u.Host == "" {
-		return errors.New("vantage_url has no host")
+		return fmt.Errorf("%w: vantage_url has no host", ErrBundleValidation)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%w: vantage_url must not contain embedded credentials", ErrBundleValidation)
+	}
+	if u.Path != "" && u.Path != "/" {
+		return fmt.Errorf("%w: vantage_url must be a bare origin (no path), got %q", ErrBundleValidation, u.Path)
+	}
+	if u.RawQuery != "" {
+		return fmt.Errorf("%w: vantage_url must not contain a query string", ErrBundleValidation)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("%w: vantage_url must not contain a fragment", ErrBundleValidation)
 	}
 	return nil
 }

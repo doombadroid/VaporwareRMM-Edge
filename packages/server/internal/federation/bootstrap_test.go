@@ -400,6 +400,37 @@ func TestBootstrap_FallsBackToDefaultWhenIntervalZero(t *testing.T) {
 	}
 }
 
+func TestValidateVantageURL_Strict(t *testing.T) {
+	cases := []struct {
+		name    string
+		url     string
+		wantErr bool
+	}{
+		{"valid_https", "https://vantage.example.com", false},
+		{"valid_https_with_port", "https://vantage.example.com:8443", false},
+		{"valid_trailing_slash", "https://vantage.example.com/", false},
+		{"reject_http", "http://vantage.example.com", true},
+		{"reject_path", "https://vantage.example.com/foo", true},
+		{"reject_query", "https://vantage.example.com?token=abc", true},
+		{"reject_fragment", "https://vantage.example.com#section", true},
+		{"reject_userinfo_only", "https://user@vantage.example.com", true},
+		{"reject_userinfo_password", "https://user:pass@vantage.example.com", true},
+		{"reject_no_scheme", "vantage.example.com", true},
+		{"reject_empty", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateVantageURL(tc.url)
+			if (err != nil) != tc.wantErr {
+				t.Errorf("validateVantageURL(%q): err=%v, wantErr=%v", tc.url, err, tc.wantErr)
+			}
+			if tc.wantErr && err != nil && !errors.Is(err, ErrBundleValidation) {
+				t.Errorf("rejection must wrap ErrBundleValidation; got %v", err)
+			}
+		})
+	}
+}
+
 func TestBootstrap_TailnetJoinFailure_NoRegister(t *testing.T) {
 	// If the tailnet join fails, registration must not be attempted.
 	srv := registerMock(t, http.StatusOK, map[string]any{"edge_id": "x", "edge_token": "vet_x", "token_expires_at": 1, "poll_interval_seconds": 15})
