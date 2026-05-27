@@ -343,6 +343,10 @@ function FederationPairPanel() {
   const [validating, setValidating] = useState(false)
   const [pairing, setPairing] = useState(false)
   const [preview, setPreview] = useState<BundlePreview | null>(null)
+  // validatedText is the exact textarea content that produced `preview`.
+  // Editing away from it clears the preview, so an operator can't validate
+  // bundle A then pair against an edited bundle B (codex rounds 3,4,5).
+  const [validatedText, setValidatedText] = useState<string | null>(null)
   const [pairedURL, setPairedURL] = useState<string | null>(null)
   const [error, setError] = useState('')
 
@@ -358,11 +362,14 @@ function FederationPairPanel() {
   const validate = async () => {
     setError('')
     setPreview(null)
+    setValidatedText(null)
+    const text = bundleText
     const parsed = parseBundle()
     if (parsed === null) return
     setValidating(true)
     try {
       setPreview(await federationApi.validateBundle(parsed))
+      setValidatedText(text) // remember exactly what was validated
     } catch (e: unknown) {
       setError(federationErr(e, 'Bundle validation failed'))
     } finally {
@@ -371,6 +378,11 @@ function FederationPairPanel() {
   }
 
   const pair = async () => {
+    // Defense in depth: never pair against text that wasn't validated.
+    if (bundleText !== validatedText) {
+      setError('Bundle changed since validation. Please re-validate before pairing.')
+      return
+    }
     const parsed = parseBundle()
     if (parsed === null) return
     setError('')
@@ -411,7 +423,14 @@ function FederationPairPanel() {
         <>
           <textarea
             value={bundleText}
-            onChange={(e) => setBundleText(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value
+              setBundleText(v)
+              if (v !== validatedText) {
+                setPreview(null)
+                setValidatedText(null)
+              }
+            }}
             rows={5}
             className="w-full bg-white/[0.04] border border-white/[0.08] rounded-lg px-3 py-2 text-xs font-mono text-white placeholder:text-white/20 focus:outline-none focus:border-violet-500/40"
             placeholder="Paste enrollment bundle from Vantage"
@@ -443,7 +462,7 @@ function FederationPairPanel() {
             >
               {validating ? 'Validating...' : 'Validate bundle'}
             </Button>
-            {preview && (
+            {preview && bundleText === validatedText && (
               <Button
                 size="sm"
                 onClick={pair}
