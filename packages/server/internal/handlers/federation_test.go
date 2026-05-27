@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"vaporrmm/server/internal/crypto"
 	"vaporrmm/server/internal/db"
 	"vaporrmm/server/internal/federation"
 
@@ -28,9 +29,26 @@ import (
 // pattern in branding_test.go / tailscale_test.go).
 var handlerDBOnce sync.Once
 
+// TestMain pins the encryption key ONCE for the whole package. crypto reads
+// SECRETS_ENCRYPTION_KEY only in init() at process start, so an os.Setenv from
+// a test helper never changes the in-memory key — and under
+// DEV_ALLOW_UNENCRYPTED_SECRETS=1 the token store would silently persist
+// plaintext. It MUST be set exactly once and before any test runs:
+// SetKeyForTests writes the unsynchronised encKey global, while the bootstrap
+// handler's fire-and-forget events.AuditLog goroutine reads it to sign the
+// audit chain, so a per-test write would race those lingering goroutines
+// (codex round 7).
+func TestMain(m *testing.M) {
+	if err := crypto.SetKeyForTests("fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY="); err != nil {
+		panic("handlers test setup: set crypto key: " + err.Error())
+	}
+	os.Exit(m.Run())
+}
+
 func setupHandlerDB(t *testing.T) {
 	t.Helper()
-	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	// Encryption key is pinned once in TestMain (crypto.SetKeyForTests) — doing
+	// it per-test would race the fire-and-forget audit goroutines reading encKey.
 	dir := t.TempDir()
 	// Point federation state at empty per-test temp paths so CurrentStatus
 	// reports "not paired" deterministically (the already-paired guard).
