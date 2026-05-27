@@ -2,6 +2,8 @@ package federation
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -29,12 +31,13 @@ type Runtime struct {
 	wg      sync.WaitGroup
 	running bool
 
-	statusMu  sync.RWMutex
-	connected bool
-	lastSync  time.Time
-	lastErr   error
-	lastErrAt time.Time
-	pollCount int
+	statusMu         sync.RWMutex
+	connected        bool
+	lastSync         time.Time
+	lastErr          error
+	lastErrAt        time.Time
+	pollCount        int
+	recoveryRequired bool
 
 	// onPollComplete, when non-nil, fires after each poll cycle finishes
 	// (success or failure). Test-only synchronisation hook.
@@ -90,13 +93,19 @@ func (r *Runtime) run(ctx context.Context) {
 		case <-timer.C:
 		}
 		next := r.pollOnce(ctx)
+		if r.onPollComplete != nil {
+			r.onPollComplete()
+		}
+		// A token-persist failure is terminal: every further poll would
+		// 401. Stop the loop until the operator re-pairs (codex round-5 #3).
+		if r.RecoveryRequired() {
+			slog.Warn("federation: poll loop stopped — manual recovery required (re-pair this Edge)")
+			return
+		}
 		if next <= 0 {
 			next = r.interval
 		}
 		timer.Reset(next)
-		if r.onPollComplete != nil {
-			r.onPollComplete()
-		}
 	}
 }
 
@@ -109,6 +118,26 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	resp, err := r.client.Poll(ctx)
 	if err != nil {
 		r.recordError(err)
+		// Token-persist failure after a rotation is terminal: Vantage
+		// already invalidated the old token and we could not store the new
+		// one, so every further poll would 401. Require a manual re-pair and
+		// stop the loop (codex round-5 #3). Log a REDACTED identifier, never
+		// the plaintext (codex round-3 #1).
+		var tpe *TokenPersistError
+		if errors.As(err, &tpe) {
+			sum := sha256.Sum256([]byte(tpe.NewToken))
+			prefix := tpe.NewToken
+			if len(prefix) > 8 {
+				prefix = prefix[:8]
+			}
+			slog.Error("federation: rotation persist failed; the new token is unrecoverable, federation requires manual repair",
+				"token_prefix", prefix,
+				"token_hash", hex.EncodeToString(sum[:])[:16],
+				"expires_at", tpe.ExpiresAt,
+				"remediation", "re-pair this Edge with a fresh enrollment bundle; revoke the floating token at Vantage first")
+			r.setRecoveryRequired()
+			return r.interval
+		}
 		// Honor the server's backoff signal: a 429 carries Retry-After,
 		// which we wait out instead of hammering Vantage at the base
 		// interval and prolonging the disconnection (codex round-1 #5).
@@ -185,6 +214,21 @@ func (r *Runtime) recordError(err error) {
 	r.lastErr = err
 	r.lastErrAt = time.Now()
 	r.pollCount++
+}
+
+func (r *Runtime) setRecoveryRequired() {
+	r.statusMu.Lock()
+	defer r.statusMu.Unlock()
+	r.recoveryRequired = true
+}
+
+// RecoveryRequired reports whether the poll loop stopped because a token
+// rotation could not be persisted. It is terminal until the operator
+// re-pairs the Edge with a fresh enrollment bundle.
+func (r *Runtime) RecoveryRequired() bool {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.recoveryRequired
 }
 
 // IsConnected reports whether the most recent poll succeeded.

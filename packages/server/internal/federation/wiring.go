@@ -158,9 +158,18 @@ func currentRuntime() *Runtime {
 	return fedRuntime
 }
 
+// Federation status values surfaced to the operator (codex round-5 #3).
+const (
+	StatusUnpaired               = "unpaired"
+	StatusActive                 = "active"
+	StatusDisconnected           = "disconnected"             // transient: Vantage unreachable
+	StatusManualRecoveryRequired = "manual_recovery_required" // terminal until re-pair
+)
+
 // StatusSnapshot is the federation state rendered by the settings page
 // (#22 / F3 commit 7). It carries no secrets.
 type StatusSnapshot struct {
+	Status         string    `json:"status"`
 	Paired         bool      `json:"paired"`
 	VantageURL     string    `json:"vantage_url"`
 	TenantID       string    `json:"tenant_id"`
@@ -184,12 +193,24 @@ func CurrentStatus() StatusSnapshot {
 		s.VantageURL = cfg.VantageURL
 		s.TenantID = cfg.TenantID
 	}
-	if rt := currentRuntime(); rt != nil {
+	rt := currentRuntime()
+	if rt != nil {
 		s.Connected = rt.IsConnected()
 		s.LastSync = rt.LastSuccessfulSync()
 		if err, at := rt.LastError(); err != nil {
 			s.LastError = err.Error()
 			s.LastErrorAt = at
+		}
+	}
+	s.Status = StatusUnpaired
+	if s.Paired {
+		switch {
+		case rt != nil && rt.RecoveryRequired():
+			s.Status = StatusManualRecoveryRequired
+		case s.Connected:
+			s.Status = StatusActive
+		default:
+			s.Status = StatusDisconnected
 		}
 	}
 	return s

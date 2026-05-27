@@ -122,12 +122,31 @@ export default function FederationSettingsPage() {
             <p className="text-sm text-white/50">Loading…</p>
           ) : status?.paired ? (
             <div className="space-y-4">
-              <div className="flex items-center gap-2">
-                <StatusDot tone={status.connected ? 'online' : 'warn'} pulse={status.connected} />
-                <span className={`text-sm font-medium ${status.connected ? 'text-emerald-300' : 'text-amber-300'}`}>
-                  {status.connected ? 'Paired' : 'Disconnected from Vantage'}
-                </span>
-              </div>
+              {(() => {
+                const recovery = status.status === 'manual_recovery_required'
+                return (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <StatusDot
+                        tone={recovery ? 'danger' : status.connected ? 'online' : 'warn'}
+                        pulse={status.connected && !recovery}
+                      />
+                      <span
+                        className={`text-sm font-medium ${recovery ? 'text-rose-300' : status.connected ? 'text-emerald-300' : 'text-amber-300'}`}
+                      >
+                        {recovery ? 'Manual repair required' : status.connected ? 'Paired' : 'Disconnected from Vantage'}
+                      </span>
+                    </div>
+                    {recovery && (
+                      <div className="rounded-lg border border-rose-500/30 bg-rose-500/[0.06] p-3 text-xs text-rose-200/90 leading-relaxed">
+                        A token rotation could not be saved, so federation has stopped. Re-pair this Edge with a
+                        fresh enrollment bundle (revoke the floating token at Vantage first). See server logs for
+                        the affected token reference.
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
               <dl className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div className="bg-white/[0.02] rounded-lg border border-white/[0.04] px-3 py-2 sm:col-span-2">
                   <dt className="text-[10px] uppercase tracking-wider text-white/35">Vantage URL</dt>

@@ -1097,6 +1097,7 @@ export type BundlePreview = {
 };
 
 export type FederationStatus = {
+  status: string; // unpaired | active | disconnected | manual_recovery_required
   paired: boolean;
   vantage_url: string;
   tenant_id: string;

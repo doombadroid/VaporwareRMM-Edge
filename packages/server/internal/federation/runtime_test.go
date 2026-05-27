@@ -2,6 +2,7 @@ package federation
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -163,6 +164,41 @@ func TestRuntime_HonorsRetryAfter(t *testing.T) {
 	// Without honoring Retry-After the second poll would land ~20ms later.
 	if gap < 900*time.Millisecond {
 		t.Errorf("Retry-After not honored: gap between poll 1 and 2 = %v, want >= ~1s", gap)
+	}
+}
+
+func TestRuntime_TokenPersistError_StopsPolling(t *testing.T) {
+	var n int64
+	// Poll returns a rotation; TokenStore.Set fails → Client.Poll returns
+	// *TokenPersistError, which the loop must treat as terminal.
+	ts := &memTokenStore{token: "vet_old", expiresAt: time.Now().Add(time.Hour), setErr: errors.New("disk full")}
+	h := func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&n, 1)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
+			"commands":                  []any{},
+			"new_edge_token":            "vet_rotated",
+			"new_token_expires_at":      time.Now().Add(30 * 24 * time.Hour).Unix(),
+			"next_poll_after_seconds":   0,
+			"min_required_edge_version": "0.1.0",
+		})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "edgesig"}, &memCheckpoint{})
+	rt := NewRuntime(c, 15*time.Millisecond)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool { return rt.RecoveryRequired() }) {
+		t.Fatal("expected RecoveryRequired after rotation-persist failure")
+	}
+	after := atomic.LoadInt64(&n)
+	time.Sleep(90 * time.Millisecond) // would be ~6 polls at 15ms if still looping
+	if got := atomic.LoadInt64(&n); got != after {
+		t.Errorf("poll loop kept polling after terminal token-persist error: %d -> %d", after, got)
+	}
+	if rt.IsConnected() {
+		t.Errorf("IsConnected should be false in the recovery state")
 	}
 }
 
