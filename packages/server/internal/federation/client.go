@@ -382,12 +382,23 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 		if derr := json.Unmarshal(body, &resp); derr != nil {
 			return PollResponse{}, fmt.Errorf("federation: poll: decode response: %w", derr)
 		}
+		// Validate Vantage's response against the F2 contract before acting
+		// on it (codex round 7 sweep). vantage_version is required for
+		// compatibility checks.
+		if resp.VantageVersion == "" {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing vantage_version", ErrProtocolViolation)
+		}
 		// Vantage guarantees a non-empty chain head in every poll response
 		// (F2 contract). A missing one is a protocol violation — version
 		// skew or a Vantage bug — and accepting it silently would let
 		// cross-attestation proceed without an anchor (codex round 5).
 		if resp.AuditChainHead.Seq <= 0 || resp.AuditChainHead.Signature == "" {
 			return PollResponse{}, fmt.Errorf("%w: poll response missing audit_chain_head", ErrProtocolViolation)
+		}
+		// A rotation must carry a future expiry, or we'd persist a token
+		// that is already dead (codex round 7).
+		if resp.NewEdgeToken != "" && resp.NewTokenExpiresAt <= time.Now().Unix() {
+			return PollResponse{}, fmt.Errorf("%w: new_edge_token provided but new_token_expires_at (%d) is not in the future", ErrProtocolViolation, resp.NewTokenExpiresAt)
 		}
 		// Atomic-persist contract (F2): the old token is dead the
 		// instant Vantage issued the new one. Persist before returning
@@ -448,6 +459,15 @@ func (c *Client) PushEvents(ctx context.Context, events []Event) (EventsResponse
 		var resp EventsResponse
 		if derr := json.Unmarshal(body, &resp); derr != nil {
 			return EventsResponse{}, fmt.Errorf("federation: events: decode response: %w", derr)
+		}
+		// Validate the response shape (codex round 7 sweep).
+		if resp.Accepted < 0 {
+			return EventsResponse{}, fmt.Errorf("%w: events response accepted is negative (%d)", ErrProtocolViolation, resp.Accepted)
+		}
+		for i, rj := range resp.Rejected {
+			if rj.CorrelationID == "" || rj.Reason == "" {
+				return EventsResponse{}, fmt.Errorf("%w: events response rejected[%d] missing correlation_id or reason", ErrProtocolViolation, i)
+			}
 		}
 		return resp, nil
 	case http.StatusUnauthorized:

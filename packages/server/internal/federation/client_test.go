@@ -244,6 +244,55 @@ func TestClient_Register_RejectsExpiredToken(t *testing.T) {
 	}
 }
 
+// TestClient_AllRequiredResponseFieldsValidated is the forcing function for
+// the recurring "unvalidated Vantage response field" class (rounds 6, 7):
+// for every required field of every response, an empty/zero value must yield
+// ErrProtocolViolation. Adding a required field requires a row here.
+func TestClient_AllRequiredResponseFieldsValidated(t *testing.T) {
+	future := time.Now().Add(time.Hour).Unix()
+	past := time.Now().Add(-time.Hour).Unix()
+	validChain := func() map[string]any { return map[string]any{"seq": 1, "signature": "s"} }
+	call := func(endpoint string, body map[string]any) error {
+		ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+		c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, body) },
+			ts, &memChainHead{seq: 1, sig: "s"}, &memCheckpoint{})
+		switch endpoint {
+		case "register":
+			_, err := c.Register(context.Background(), RegisterRequest{EnrollmentToken: "vrt_x", EdgeVersion: "0.1.0"})
+			return err
+		case "poll":
+			_, err := c.Poll(context.Background())
+			return err
+		default:
+			_, err := c.PushEvents(context.Background(), []Event{{CorrelationID: "c", Type: "heartbeat", Payload: json.RawMessage("{}")}})
+			return err
+		}
+	}
+	cases := []struct {
+		name     string
+		endpoint string
+		body     map[string]any
+	}{
+		{"register_empty_edge_id", "register", map[string]any{"edge_id": "", "edge_token": "vet_x", "token_expires_at": future, "poll_interval_seconds": 15}},
+		{"register_empty_token", "register", map[string]any{"edge_id": "e", "edge_token": "", "token_expires_at": future, "poll_interval_seconds": 15}},
+		{"register_expired_token", "register", map[string]any{"edge_id": "e", "edge_token": "vet_x", "token_expires_at": past, "poll_interval_seconds": 15}},
+		{"poll_chain_seq_zero", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": map[string]any{"seq": 0, "signature": "s"}, "commands": []any{}}},
+		{"poll_chain_sig_empty", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": map[string]any{"seq": 1, "signature": ""}, "commands": []any{}}},
+		{"poll_vantage_version_empty", "poll", map[string]any{"vantage_version": "", "audit_chain_head": validChain(), "commands": []any{}}},
+		{"poll_rotation_no_expiry", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{}, "new_edge_token": "vet_new", "new_token_expires_at": 0}},
+		{"poll_rotation_past_expiry", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{}, "new_edge_token": "vet_new", "new_token_expires_at": past}},
+		{"events_accepted_negative", "events", map[string]any{"accepted": -1, "rejected": []any{}}},
+		{"events_rejected_missing_reason", "events", map[string]any{"accepted": 0, "rejected": []any{map[string]any{"correlation_id": "c", "reason": ""}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := call(tc.endpoint, tc.body); !errors.Is(err, ErrProtocolViolation) {
+				t.Errorf("%s: want ErrProtocolViolation, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
 // ---- Poll ----
 
 func TestPoll_HappyPath_NoRotation(t *testing.T) {
