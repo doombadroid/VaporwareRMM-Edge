@@ -186,6 +186,25 @@ func containsArg(args []string, want string) bool {
 	return false
 }
 
+// authKeyFileArg returns the path from a "--auth-key=file:<path>" arg, or "".
+func authKeyFileArg(args []string) string {
+	for _, a := range args {
+		if p, ok := strings.CutPrefix(a, "--auth-key=file:"); ok {
+			return p
+		}
+	}
+	return ""
+}
+
+func argsContainSubstring(args []string, sub string) bool {
+	for _, a := range args {
+		if strings.Contains(a, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 	var upArgs []string
 	runner := func(ctx context.Context, args ...string) ([]byte, error) {
@@ -203,13 +222,20 @@ func TestCLITailscale_Up_PreservesExistingFlags(t *testing.T) {
 		t.Fatalf("Up: %v", err)
 	}
 	for _, want := range []string{
-		"up", "--authkey=tskey-auth-x", "--force-reauth", "--hostname=edge-1",
+		"up", "--force-reauth", "--hostname=edge-1",
 		"--ssh=true", "--accept-routes=true", "--accept-dns=false", "--shields-up=true",
 		"--operator=alice", "--advertise-exit-node", "--advertise-routes=10.0.0.0/24",
 	} {
 		if !containsArg(upArgs, want) {
 			t.Errorf("tailscale up missing %q; got %v", want, upArgs)
 		}
+	}
+	// The auth key is handed over by file path, never plaintext in argv.
+	if authKeyFileArg(upArgs) == "" {
+		t.Errorf("expected an --auth-key=file: arg; got %v", upArgs)
+	}
+	if argsContainSubstring(upArgs, "tskey-auth-x") {
+		t.Errorf("plaintext auth key leaked into argv: %v", upArgs)
 	}
 }
 
@@ -266,12 +292,15 @@ func TestCLITailscale_Up_TolerantOfMissingPrefs(t *testing.T) {
 	if err := ts.Up(context.Background(), "tskey-auth-x", "edge-1"); err != nil {
 		t.Fatalf("Up: %v", err)
 	}
-	// Fallback: up + authkey + force-reauth + hostname, no captured flags.
+	// Fallback: up + auth-key(file) + force-reauth + hostname, no captured flags.
 	if len(upArgs) != 4 || upArgs[0] != "up" ||
-		!containsArg(upArgs, "--authkey=tskey-auth-x") ||
+		authKeyFileArg(upArgs) == "" ||
 		!containsArg(upArgs, "--force-reauth") ||
 		!containsArg(upArgs, "--hostname=edge-1") {
-		t.Errorf("expected fallback [up --authkey --force-reauth --hostname], got %v", upArgs)
+		t.Errorf("expected fallback [up --auth-key=file: --force-reauth --hostname], got %v", upArgs)
+	}
+	if argsContainSubstring(upArgs, "tskey-auth-x") {
+		t.Errorf("plaintext auth key leaked into argv: %v", upArgs)
 	}
 }
 
@@ -293,8 +322,55 @@ func TestCLITailscale_Up_UsesForceReauth(t *testing.T) {
 	if !containsArg(upArgs, "--force-reauth") {
 		t.Errorf("tailscale up must include --force-reauth; got %v", upArgs)
 	}
-	if !containsArg(upArgs, "--authkey=tskey-auth-z") {
-		t.Errorf("tailscale up must include the bundle auth key; got %v", upArgs)
+	if authKeyFileArg(upArgs) == "" {
+		t.Errorf("tailscale up must hand the auth key over by file; got %v", upArgs)
+	}
+	if argsContainSubstring(upArgs, "tskey-auth-z") {
+		t.Errorf("plaintext auth key leaked into argv: %v", upArgs)
+	}
+}
+
+// TestCLITailscale_Up_AuthKeyViaFileNotArgv is the forcing function for the
+// argv-exposure class (codex round 8 #1): the auth key must reach tailscale
+// through a 0600 file referenced by --auth-key=file:, never on the command
+// line, and the file must be removed once `up` returns.
+func TestCLITailscale_Up_AuthKeyViaFileNotArgv(t *testing.T) {
+	const secret = "tskey-auth-SUPERSECRET12345"
+	var upArgs []string
+	var keyFileContents, keyFilePath string
+	runner := func(ctx context.Context, args ...string) ([]byte, error) {
+		if args[0] == "debug" {
+			return nil, errors.New("no prefs")
+		}
+		if args[0] == "up" {
+			upArgs = append([]string(nil), args...)
+			// Read the key the way tailscale would, while the file still exists.
+			if keyFilePath = authKeyFileArg(args); keyFilePath != "" {
+				b, _ := os.ReadFile(keyFilePath)
+				keyFileContents = string(b)
+				if fi, err := os.Stat(keyFilePath); err == nil && fi.Mode().Perm() != 0o600 {
+					t.Errorf("auth key file mode = %v, want 0600", fi.Mode().Perm())
+				}
+			}
+		}
+		return nil, nil
+	}
+	ts := cliTailscale{run: runner}
+	if err := ts.Up(context.Background(), secret, "edge-1"); err != nil {
+		t.Fatalf("Up: %v", err)
+	}
+	if argsContainSubstring(upArgs, secret) {
+		t.Errorf("auth key leaked into argv: %v", upArgs)
+	}
+	if keyFilePath == "" {
+		t.Fatalf("no --auth-key=file: arg passed; got %v", upArgs)
+	}
+	if keyFileContents != secret {
+		t.Errorf("auth key file content = %q, want the key", keyFileContents)
+	}
+	// The temp file must be removed once Up returns (no secret left on disk).
+	if _, err := os.Stat(keyFilePath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("auth key file %q not removed after Up (stat err=%v)", keyFilePath, err)
 	}
 }
 

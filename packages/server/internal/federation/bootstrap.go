@@ -168,13 +168,19 @@ func newCLITailscale() cliTailscale {
 // any non-default flag that isn't repeated on the invocation, so we first
 // capture the Edge's current preferences and re-pass the common flags
 // (codex round-1 #3). Capture is best-effort: on failure we warn and
-// proceed with just --authkey, which works on a fresh Edge and only risks
-// the "requires mentioning all non-default flags" error on an Edge that
-// already had custom Tailscale config.
+// proceed with just the auth key, which works on a fresh Edge and only
+// risks the "requires mentioning all non-default flags" error on an Edge
+// that already had custom Tailscale config.
+//
+// The auth key is handed to tailscale via a private file (--auth-key=file:),
+// never on the command line: --authkey=<key> in argv is world-visible
+// through /proc/<pid>/cmdline and `ps` for the lifetime of the command, so
+// any unprivileged user on the host could capture and replay it (codex
+// round 8 #1).
 //
 // Preserved flags: --ssh, --advertise-exit-node, --advertise-routes,
-// --operator, --accept-routes, --accept-dns. Other custom flags may need
-// to be re-set manually after bootstrap.
+// --advertise-tags, --operator, --accept-routes, --accept-dns. Other custom
+// flags may need to be re-set manually after bootstrap.
 func (c cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
 	flags, err := captureExistingTailscaleFlags(ctx, c.run)
 	if err != nil {
@@ -182,11 +188,16 @@ func (c cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
 			"error", err)
 		flags = nil
 	}
+	keyPath, cleanup, err := writeAuthKeyFile(authKey)
+	if err != nil {
+		return fmt.Errorf("tailscale up: %w", err)
+	}
+	defer cleanup()
 	// --force-reauth makes the bundle's auth key actually re-authenticate
 	// this node into the bundle's tailnet even if it was already logged into
 	// a different tailnet (BYO Tailscale). Federating intentionally leaves
 	// the prior tailnet (codex round 6).
-	args := []string{"up", "--authkey=" + authKey, "--force-reauth"}
+	args := []string{"up", "--auth-key=file:" + keyPath, "--force-reauth"}
 	if hostname != "" {
 		args = append(args, "--hostname="+hostname)
 	}
@@ -195,6 +206,42 @@ func (c cliTailscale) Up(ctx context.Context, authKey, hostname string) error {
 		return fmt.Errorf("tailscale up: %w", err)
 	}
 	return nil
+}
+
+// writeAuthKeyFile writes the auth key to a private (0600) temp file so it
+// can be handed to `tailscale up --auth-key=file:<path>` instead of on the
+// command line. Threat model: the only thing exposed in argv is the file
+// PATH; the key bytes live in a 0600 file readable solely by this process's
+// owner (and root), and the file is removed the instant `up` returns. This
+// is materially better than --authkey=<key>, which exposes the secret to
+// every user on the host via /proc/<pid>/cmdline and `ps`. Tailscale's
+// --auth-key supports the "file:" scheme exactly for this (verified against
+// the deployment target's `tailscale up --help`, v1.96.5).
+func writeAuthKeyFile(key string) (path string, cleanup func(), err error) {
+	noop := func() {}
+	f, err := os.CreateTemp("", "vaporrmm-tsauth-*.key")
+	if err != nil {
+		return "", noop, fmt.Errorf("create auth key file: %w", err)
+	}
+	path = f.Name()
+	cleanup = func() { _ = os.Remove(path) }
+	// CreateTemp is already 0600 on Unix; set it explicitly so the guarantee
+	// is independent of platform defaults.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", noop, fmt.Errorf("chmod auth key file: %w", err)
+	}
+	if _, err := f.WriteString(key); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", noop, fmt.Errorf("write auth key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", noop, fmt.Errorf("close auth key file: %w", err)
+	}
+	return path, cleanup, nil
 }
 
 func (c cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
@@ -267,6 +314,7 @@ func captureExistingTailscaleFlags(ctx context.Context, run func(ctx context.Con
 //   - --auto-update: a nested AutoUpdatePrefs struct, version-variant.
 //   - --stateful-filtering: a newer flag; emitting it unconditionally would
 //     "unknown flag" on older tailscale binaries and abort bootstrap.
+//
 // Only stable, independent boolean flags are emitted unconditionally.
 func flagsFromPrefs(p tailscalePrefs) []string {
 	flags := []string{
