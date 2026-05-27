@@ -75,27 +75,64 @@ func validBundleJSON(t *testing.T) string {
 // the right HTTP status + machine code, and that only genuinely unexpected
 // errors fall through to 500 (codex round-1 #4). Sentinels are wrapped to
 // mimic how Bootstrap returns them in production.
-func TestBootstrapErrStatus(t *testing.T) {
+// TestBootstrapErrStatus_AllKnownErrorsClassified pins the status+code for
+// every error federation.Bootstrap can surface — using the concrete error
+// TYPES it actually returns (TokenPersistError, RateLimitedError) so the
+// struct→sentinel errors.Is wiring is exercised too. Sentinels that map to
+// 500 are listed explicitly, so a 500 here is asserted as deliberate.
+func TestBootstrapErrStatus_AllKnownErrorsClassified(t *testing.T) {
 	cases := []struct {
 		name       string
 		err        error
 		wantStatus int
 		wantCode   string
 	}{
-		{"enrollment invalid", federation.ErrEnrollmentInvalid, fiber.StatusUnauthorized, "enrollment_invalid"},
-		{"enrollment consumed", federation.ErrEnrollmentConsumed, fiber.StatusConflict, "enrollment_consumed"},
-		{"version too old", federation.ErrVersionTooOld, fiber.StatusUpgradeRequired, "edge_version_below_minimum"},
-		{"rate limited", federation.ErrRateLimited, fiber.StatusServiceUnavailable, "vantage_rate_limited"},
-		{"bundle validation", fmt.Errorf("bootstrap: %w", federation.ErrBundleValidation), fiber.StatusBadRequest, "bundle_validation_failed"},
-		{"tailscale join", fmt.Errorf("bootstrap: %w", federation.ErrTailscaleJoinFailed), fiber.StatusServiceUnavailable, "tailscale_join_failed"},
-		{"token persist", fmt.Errorf("bootstrap: %w", federation.ErrTokenPersistFailed), fiber.StatusInternalServerError, "token_persist_failed"},
-		{"unexpected", errors.New("boom"), fiber.StatusInternalServerError, "internal_error"},
+		{"enrollment_invalid", federation.ErrEnrollmentInvalid, fiber.StatusUnauthorized, "enrollment_invalid"},
+		{"enrollment_consumed", federation.ErrEnrollmentConsumed, fiber.StatusConflict, "enrollment_consumed"},
+		{"version_too_old", federation.ErrVersionTooOld, fiber.StatusUpgradeRequired, "edge_version_below_minimum"},
+		{"bundle_validation", fmt.Errorf("bootstrap: %w", federation.ErrBundleValidation), fiber.StatusBadRequest, "bundle_validation_failed"},
+		{"tailscale_join", fmt.Errorf("bootstrap: %w", federation.ErrTailscaleJoinFailed), fiber.StatusServiceUnavailable, "tailscale_join_failed"},
+		{"token_persist_struct", &federation.TokenPersistError{NewToken: "vet_test", ExpiresAt: 0, Err: errors.New("disk full")}, fiber.StatusInternalServerError, "token_persist_failed"},
+		{"rate_limited_struct", &federation.RateLimitedError{RetryAfter: 30 * time.Second}, fiber.StatusServiceUnavailable, "vantage_rate_limited"},
+		{"vantage_unreachable", federation.ErrVantageUnreachable, fiber.StatusServiceUnavailable, "vantage_unreachable"},
+		{"deadline_exceeded", context.DeadlineExceeded, fiber.StatusGatewayTimeout, "bootstrap_timeout"},
+		{"unexpected_internal", errors.New("boom"), fiber.StatusInternalServerError, "internal_error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			status, code := bootstrapErrStatus(tc.err)
 			if status != tc.wantStatus || code != tc.wantCode {
 				t.Errorf("got (%d, %q), want (%d, %q)", status, code, tc.wantStatus, tc.wantCode)
+			}
+		})
+	}
+}
+
+// TestBootstrapErrStatus_AllExportedSentinelsCovered is the forcing
+// function that ends the recurring "missing sentinel case" finding (rounds
+// 1, 2, 4): every bootstrap-relevant sentinel must map to something other
+// than the default 500/internal_error. A new sentinel that Bootstrap can
+// return must be added both to bootstrapErrStatus and to this list, or the
+// suite fails before merge.
+func TestBootstrapErrStatus_AllExportedSentinelsCovered(t *testing.T) {
+	bootstrapSentinels := []error{
+		federation.ErrEnrollmentInvalid,
+		federation.ErrEnrollmentConsumed,
+		federation.ErrVersionTooOld,
+		federation.ErrBundleValidation,
+		federation.ErrTailscaleJoinFailed,
+		federation.ErrTokenPersistFailed,
+		federation.ErrRateLimited,
+		federation.ErrVantageUnreachable,
+		// Poll/events-only sentinels (ErrTokenExpired,
+		// ErrTokenRotatedConcurrently) cannot surface from Bootstrap and
+		// are intentionally excluded.
+	}
+	for _, s := range bootstrapSentinels {
+		t.Run(s.Error(), func(t *testing.T) {
+			status, code := bootstrapErrStatus(s)
+			if status == fiber.StatusInternalServerError && code == "internal_error" {
+				t.Errorf("sentinel %v falls through to default 500/internal_error; add an explicit case to bootstrapErrStatus", s)
 			}
 		})
 	}

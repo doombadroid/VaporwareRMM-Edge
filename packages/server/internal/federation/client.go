@@ -155,6 +155,14 @@ type CheckpointRecorder interface {
 }
 
 // ---- Sentinel errors ----
+//
+// Any new sentinel that federation.Bootstrap (or Register) can surface MUST
+// also be added to handlers/federation.go's bootstrapErrStatus switch AND to
+// TestBootstrapErrStatus_AllExportedSentinelsCovered's bootstrapSentinels
+// list — the suite fails if a bootstrap-relevant sentinel is left mapped to
+// the default 500 (codex round-4: ends the recurring missing-case finding).
+// Poll/events-only sentinels (ErrTokenExpired, ErrTokenRotatedConcurrently)
+// are exempt; they never reach bootstrap.
 
 var (
 	// ErrEnrollmentInvalid is returned by Register on 401 (enrollment

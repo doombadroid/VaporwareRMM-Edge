@@ -126,6 +126,13 @@ func bootstrapErrStatus(err error) (int, string) {
 		return fiber.StatusServiceUnavailable, "tailscale_join_failed"
 	case errors.Is(err, federation.ErrTokenPersistFailed):
 		return fiber.StatusInternalServerError, "token_persist_failed"
+	case errors.Is(err, federation.ErrVantageUnreachable):
+		return fiber.StatusServiceUnavailable, "vantage_unreachable"
+	case errors.Is(err, context.DeadlineExceeded):
+		// 504: Edge is the gateway to Vantage and the upstream pair
+		// exceeded its deadline. (context.Canceled from server shutdown is
+		// handled in the handler before this, as server_shutting_down.)
+		return fiber.StatusGatewayTimeout, "bootstrap_timeout"
 	default:
 		return fiber.StatusInternalServerError, "internal_error"
 	}
