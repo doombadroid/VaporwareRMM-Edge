@@ -85,7 +85,37 @@ func bootstrapTestDeps(t *testing.T, ts tailscaleJoiner, store TokenStore, hc *h
 		jwtKeyPath:  filepath.Join(dir, "jwt.enc"),
 		auditPaired: func(edgeID, vantageURL string) { *audited = true },
 		startLoop:   func(c *Client, _ time.Duration) { *started = c },
+		// Fast identity polling so empty-identity tests don't sit on the
+		// 4-minute production budget.
+		identityPollTimeout:    100 * time.Millisecond,
+		identityInitialBackoff: 1 * time.Millisecond,
+		identityMaxBackoff:     5 * time.Millisecond,
 	}
+}
+
+// idResult is one scripted SelfIdentity return.
+type idResult struct{ id, ip string }
+
+// sequenceTailscale returns successive SelfIdentity results, clamping to the
+// last entry so "always empty" or "empty then approved" are both expressible.
+type sequenceTailscale struct {
+	results  []idResult
+	upErr    error
+	upCalled bool
+	calls    int
+}
+
+func (s *sequenceTailscale) Up(ctx context.Context, key, host string) error {
+	s.upCalled = true
+	return s.upErr
+}
+func (s *sequenceTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
+	i := s.calls
+	s.calls++
+	if i >= len(s.results) {
+		i = len(s.results) - 1
+	}
+	return s.results[i].id, s.results[i].ip, nil
 }
 
 func TestValidateBundle_RejectsMalformed(t *testing.T) {
@@ -577,6 +607,101 @@ func TestBootstrap_EmptyTailscaleIP_FailsBeforeRegister(t *testing.T) {
 	}
 	if started != nil {
 		t.Error("runtime started despite empty tailscale IP")
+	}
+}
+
+func TestBootstrap_WaitsForIdentityWhenPendingApproval(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "edge-approved", "edge_token": "vet_approved",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	// Empty for the first three polls (pending approval), then identity lands.
+	ts := &sequenceTailscale{results: []idResult{{"", ""}, {"", ""}, {"", ""}, {"node-ok", "100.64.0.5"}}}
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, ts, store, srv.Client(), &audited, &started)
+	deps.identityInitialBackoff = 5 * time.Millisecond
+	deps.identityMaxBackoff = 20 * time.Millisecond
+	deps.identityPollTimeout = 2 * time.Second
+
+	start := time.Now()
+	if err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps); err != nil {
+		t.Fatalf("bootstrap: %v", err)
+	}
+	if ts.calls < 4 {
+		t.Errorf("SelfIdentity called %d times, want >= 4 (must poll through the pending-approval window)", ts.calls)
+	}
+	// Must have backed off between polls (5+10+20ms ≈ 35ms minimum), not spun.
+	if elapsed := time.Since(start); elapsed < 30*time.Millisecond {
+		t.Errorf("bootstrap returned in %v; expected backoff waits between polls", elapsed)
+	}
+	if tok, _ := store.snapshot(); tok != "vet_approved" {
+		t.Errorf("token not persisted after delayed identity: %q", tok)
+	}
+	if started == nil {
+		t.Error("poll loop not started after delayed-approval pairing")
+	}
+}
+
+func TestBootstrap_TimesOutOnPersistentlyEmptyIdentity(t *testing.T) {
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	ts := &sequenceTailscale{results: []idResult{{"", ""}}} // never approved
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, ts, store, srv.Client(), &audited, &started)
+	deps.identityInitialBackoff = 2 * time.Millisecond
+	deps.identityMaxBackoff = 4 * time.Millisecond
+	deps.identityPollTimeout = 30 * time.Millisecond
+
+	err := bootstrapWith(context.Background(), testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if !errors.Is(err, ErrTailscaleJoinFailed) {
+		t.Fatalf("want ErrTailscaleJoinFailed, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "approval") {
+		t.Errorf("timeout error should hint at device approval; got %v", err)
+	}
+	if started != nil {
+		t.Error("runtime started despite identity timeout")
+	}
+	if tok, _ := store.snapshot(); tok != "" {
+		t.Error("token persisted despite identity timeout (register must not run)")
+	}
+}
+
+func TestBootstrap_IdentityPoll_RespectsContextCancel(t *testing.T) {
+	// Long poll budget, but the context is cancelled (server shutdown) mid-wait.
+	// Cancellation must win over the timeout.
+	srv := registerMock(t, http.StatusOK, map[string]any{
+		"edge_id": "e", "edge_token": "vet_x",
+		"token_expires_at": time.Now().Add(time.Hour).Unix(), "poll_interval_seconds": 15,
+	})
+	ts := &sequenceTailscale{results: []idResult{{"", ""}}} // never approved
+	store := &memTokenStore{}
+	var started *Client
+	audited := false
+	deps := bootstrapTestDeps(t, ts, store, srv.Client(), &audited, &started)
+	deps.identityPollTimeout = 10 * time.Second
+	deps.identityInitialBackoff = 40 * time.Millisecond
+	deps.identityMaxBackoff = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(20 * time.Millisecond); cancel() }()
+
+	start := time.Now()
+	err := bootstrapWith(ctx, testBundle(srv.URL, testEd25519PEM(t)), deps)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Errorf("cancellation took %v; should beat the 10s timeout quickly", elapsed)
+	}
+	if started != nil {
+		t.Error("runtime started despite cancelled bootstrap")
 	}
 }
 

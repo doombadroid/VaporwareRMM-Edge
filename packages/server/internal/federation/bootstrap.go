@@ -244,6 +244,57 @@ func writeAuthKeyFile(key string) (path string, cleanup func(), err error) {
 	return path, cleanup, nil
 }
 
+// Identity-poll schedule (codex round 8 #2). On a tailnet with device
+// approval enabled, `tailscale up` consumes the single-use auth key
+// immediately but Self.ID/IP only materialize once a Vantage admin approves
+// the node. The poll budget sits inside the ~5-minute total bootstrap budget
+// (handler detaches a 5-minute context, codex round 3).
+const (
+	defaultIdentityPollTimeout    = 4 * time.Minute
+	defaultIdentityInitialBackoff = 2 * time.Second
+	defaultIdentityMaxBackoff     = 30 * time.Second
+)
+
+// waitForTailnetIdentity polls SelfIdentity until the node has BOTH an ID and
+// an IP, or the timeout elapses. Aborting on the first empty read (codex
+// round 6) stranded operators whose tailnet requires device approval: the
+// auth key is already spent, the enrollment token unused, and the empty
+// interval (waiting for the admin to approve) is exactly when identity is
+// not yet available. Bounded polling lets bootstrap proceed automatically as
+// soon as approval lands (codex round 8 #2).
+//
+// A hard SelfIdentity error is returned immediately (no retry — it is not a
+// "pending" signal). The loop honors both ctx cancellation (server shutdown)
+// and its own deadline; whichever fires first wins.
+func waitForTailnetIdentity(ctx context.Context, ts tailscaleJoiner, timeout, initialBackoff, maxBackoff time.Duration) (id, ip string, err error) {
+	deadline := time.Now().Add(timeout)
+	backoff := initialBackoff
+	for {
+		id, ip, err = ts.SelfIdentity(ctx)
+		if err != nil {
+			return "", "", fmt.Errorf("%w: read tailnet identity: %w", ErrTailscaleJoinFailed, err)
+		}
+		if id != "" && ip != "" {
+			return id, ip, nil
+		}
+		// Empty identity — node likely pending approval. Stop if the next
+		// backoff would overrun the deadline.
+		if time.Now().Add(backoff).After(deadline) {
+			return "", "", fmt.Errorf("%w: tailnet identity not available within %v (device approval pending? approve this Edge's node in the Vantage admin; if approval takes longer, re-issue the enrollment and retry)", ErrTailscaleJoinFailed, timeout)
+		}
+		slog.Info("federation bootstrap: tailnet identity not yet available, waiting (node may be pending device approval)",
+			"backoff", backoff.String(), "id_empty", id == "", "ip_empty", ip == "")
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff *= 2; backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
+}
+
 func (c cliTailscale) SelfIdentity(ctx context.Context) (string, string, error) {
 	out, err := c.run(ctx, "status", "--json")
 	if err != nil {
@@ -364,6 +415,11 @@ type bootstrapDeps struct {
 	// startLoop starts the federation poll loop after a successful pair,
 	// with the poll interval Vantage assigned at registration.
 	startLoop func(client *Client, interval time.Duration)
+	// Identity-poll schedule; zero values fall back to the package defaults
+	// (production). Tests inject tiny values to keep polling fast.
+	identityPollTimeout    time.Duration
+	identityInitialBackoff time.Duration
+	identityMaxBackoff     time.Duration
 }
 
 // Bootstrap is the production entry point: consume the enrollment bundle,
@@ -433,22 +489,30 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 	if err := d.ts.Up(ctx, b.TailscaleAuthKey, hostname); err != nil {
 		return fmt.Errorf("%w (no compensation needed; not yet registered): %w", ErrTailscaleJoinFailed, err)
 	}
-	identity, ip, err := d.ts.SelfIdentity(ctx)
-	if err != nil {
-		// Joined the tailnet but cannot read our identity. Loud — the
-		// operator may need to inspect the node manually.
-		slog.Error("federation bootstrap: joined tailnet but failed to read tailnet identity; registration aborted", "error", err)
-		return fmt.Errorf("%w: read tailnet identity: %w", ErrTailscaleJoinFailed, err)
+	// `tailscale status` can return an empty Self.ID / no IP for a while when
+	// the node is pending device approval. The auth key is already consumed,
+	// so aborting now would strand the operator; poll until identity
+	// materializes or the budget elapses (codex round 8 #2, was round-6
+	// immediate abort).
+	timeout, initialBackoff, maxBackoff := d.identityPollTimeout, d.identityInitialBackoff, d.identityMaxBackoff
+	if timeout <= 0 {
+		timeout = defaultIdentityPollTimeout
 	}
-	// `tailscale status` can succeed with an empty Self.ID / no IP when the
-	// node is pending approval or otherwise not fully authenticated.
-	// Registering an empty identity/IP would leave Vantage with no way to
-	// reach this Edge (codex round 6).
-	if identity == "" || ip == "" {
-		slog.Error("federation bootstrap: tailscale reported an empty identity or IP; node not fully authenticated",
-			"identity_empty", identity == "", "ip_empty", ip == "",
-			"remediation", "wait for tailnet authorization to complete, then retry; check `tailscale status` for node state")
-		return fmt.Errorf("%w: tailnet identity or IP is empty (node not fully authenticated)", ErrTailscaleJoinFailed)
+	if initialBackoff <= 0 {
+		initialBackoff = defaultIdentityInitialBackoff
+	}
+	if maxBackoff <= 0 {
+		maxBackoff = defaultIdentityMaxBackoff
+	}
+	identity, ip, err := waitForTailnetIdentity(ctx, d.ts, timeout, initialBackoff, maxBackoff)
+	if err != nil {
+		// Joined the tailnet but identity never became available (hard error,
+		// timeout, or shutdown). Loud — the operator may need to approve the
+		// node or inspect it manually.
+		slog.Error("federation bootstrap: tailnet identity unavailable after join; registration aborted",
+			"error", err,
+			"remediation", "if the node is pending approval, approve it in the Vantage admin and it will register automatically; otherwise check `tailscale status`")
+		return err
 	}
 
 	// ---- Phase 3: register (Register persists the Edge token = commit) ----
