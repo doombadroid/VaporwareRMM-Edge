@@ -93,7 +93,7 @@ func TestBootstrapErrStatus_AllKnownErrorsClassified(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{"enrollment_invalid", federation.ErrEnrollmentInvalid, fiber.StatusUnauthorized, "enrollment_invalid"},
+		{"enrollment_invalid", federation.ErrEnrollmentInvalid, fiber.StatusUnprocessableEntity, "enrollment_invalid"},
 		{"enrollment_consumed", federation.ErrEnrollmentConsumed, fiber.StatusConflict, "enrollment_consumed"},
 		{"version_too_old", federation.ErrVersionTooOld, fiber.StatusUpgradeRequired, "edge_version_below_minimum"},
 		{"bundle_validation", fmt.Errorf("bootstrap: %w", federation.ErrBundleValidation), fiber.StatusBadRequest, "bundle_validation_failed"},
@@ -226,6 +226,40 @@ func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if body.Code != "vantage_rate_limited" {
 		t.Errorf("code = %q, want vantage_rate_limited", body.Code)
+	}
+}
+
+// TestBootstrap_EnrollmentInvalid_Returns422NotAuthFailure verifies an
+// invalid enrollment token maps to 422, not 401 — a 401 would trip the
+// dashboard's axios login redirect and hide the error (codex round 5).
+func TestBootstrap_EnrollmentInvalid_Returns422NotAuthFailure(t *testing.T) {
+	setupHandlerDB(t)
+	orig := federationBootstrap
+	t.Cleanup(func() { federationBootstrap = orig })
+	federationBootstrap = func(context.Context, federation.EnrollmentBundle, string) error {
+		return fmt.Errorf("federation bootstrap: register: %w", federation.ErrEnrollmentInvalid)
+	}
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
+	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode == fiber.StatusUnauthorized {
+		t.Fatal("enrollment failure returned 401 — would trip the axios /login redirect")
+	}
+	if resp.StatusCode != fiber.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", resp.StatusCode)
+	}
+	var b struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&b)
+	if b.Code != "enrollment_invalid" {
+		t.Errorf("code = %q, want enrollment_invalid", b.Code)
 	}
 }
 

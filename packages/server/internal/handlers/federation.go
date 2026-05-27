@@ -137,7 +137,10 @@ func bootstrapHandlerFunc(cfg Config, serverCtx context.Context) fiber.Handler {
 func bootstrapErrStatus(err error) (int, string) {
 	switch {
 	case errors.Is(err, federation.ErrEnrollmentInvalid):
-		return fiber.StatusUnauthorized, "enrollment_invalid"
+		// 422 not 401: a 401 trips the dashboard's axios interceptor, which
+		// redirects to /login — the operator would never see the bundle
+		// error in the pairing UI (codex round 5).
+		return fiber.StatusUnprocessableEntity, "enrollment_invalid"
 	case errors.Is(err, federation.ErrEnrollmentConsumed):
 		return fiber.StatusConflict, "enrollment_consumed"
 	case errors.Is(err, federation.ErrVersionTooOld):
