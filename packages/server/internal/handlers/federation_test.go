@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,28 +26,37 @@ import (
 // setupHandlerDB initialises a per-test database so the bootstrap handler's
 // fire-and-forget events.AuditLog goroutine has a live db.DB (mirrors the
 // pattern in branding_test.go / tailscale_test.go).
+var handlerDBOnce sync.Once
+
 func setupHandlerDB(t *testing.T) {
 	t.Helper()
 	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
 	dir := t.TempDir()
-	// Point federation state at empty temp paths so CurrentStatus reports
-	// "not paired" deterministically (the already-paired guard reads these).
+	// Point federation state at empty per-test temp paths so CurrentStatus
+	// reports "not paired" deterministically (the already-paired guard).
 	os.Setenv("FEDERATION_TOKEN_PATH", dir+"/ftoken.json")
 	os.Setenv("FEDERATION_CONFIG_PATH", dir+"/fed.json")
-	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", dir+"/federation_handler.db")
-	}
-	if err := db.Init(); err != nil {
-		t.Fatalf("db init: %v", err)
-	}
+	// Initialise the DB exactly ONCE for the package and never close it
+	// per-test: the bootstrap handler's fire-and-forget events.AuditLog
+	// goroutine can outlive the test, so reassigning/closing the global
+	// db.DB between tests is a data race. A stable db.DB + per-test
+	// ResetForTests keeps these tests isolated without that race. (Uses a
+	// package-stable temp dir, not t.TempDir, which is removed per-test.)
+	handlerDBOnce.Do(func() {
+		if os.Getenv("DATABASE_URL") == "" {
+			d, err := os.MkdirTemp("", "fed-handler-db-*")
+			if err != nil {
+				panic("setupHandlerDB mkdtemp: " + err.Error())
+			}
+			os.Setenv("DATABASE_PATH", d+"/h.db")
+		}
+		if err := db.Init(); err != nil {
+			panic("setupHandlerDB db init: " + err.Error())
+		}
+	})
 	if err := db.ResetForTests(); err != nil {
 		t.Fatalf("db reset: %v", err)
 	}
-	t.Cleanup(func() {
-		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
-			db.DB.Close()
-		}
-	})
 }
 
 // validBundleJSON returns a structurally valid enrollment bundle as JSON
