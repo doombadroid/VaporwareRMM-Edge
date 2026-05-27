@@ -28,8 +28,13 @@ import (
 func setupHandlerDB(t *testing.T) {
 	t.Helper()
 	os.Setenv("SECRETS_ENCRYPTION_KEY", "fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY=")
+	dir := t.TempDir()
+	// Point federation state at empty temp paths so CurrentStatus reports
+	// "not paired" deterministically (the already-paired guard reads these).
+	os.Setenv("FEDERATION_TOKEN_PATH", dir+"/ftoken.json")
+	os.Setenv("FEDERATION_CONFIG_PATH", dir+"/fed.json")
 	if os.Getenv("DATABASE_URL") == "" {
-		os.Setenv("DATABASE_PATH", t.TempDir()+"/federation_handler.db")
+		os.Setenv("DATABASE_PATH", dir+"/federation_handler.db")
 	}
 	if err := db.Init(); err != nil {
 		t.Fatalf("db init: %v", err)
@@ -221,6 +226,51 @@ func TestBootstrapHandler_RateLimitSetsRetryAfter(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&body)
 	if body.Code != "vantage_rate_limited" {
 		t.Errorf("code = %q, want vantage_rate_limited", body.Code)
+	}
+}
+
+// TestBootstrap_AlreadyPaired_Returns409 verifies a second bootstrap on an
+// already-paired Edge is refused (409) without touching the live token
+// (codex round 5).
+func TestBootstrap_AlreadyPaired_Returns409(t *testing.T) {
+	setupHandlerDB(t) // sets FEDERATION_TOKEN_PATH to an empty temp path
+	// Seed a persisted token so CurrentStatus reports Paired.
+	store := federation.NewFileTokenStore(os.Getenv("FEDERATION_TOKEN_PATH"))
+	if err := store.Set("vet_existing", time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("seed token: %v", err)
+	}
+	orig := federationBootstrap
+	t.Cleanup(func() { federationBootstrap = orig })
+	called := false
+	federationBootstrap = func(context.Context, federation.EnrollmentBundle, string) error {
+		called = true
+		return nil
+	}
+
+	app := fiber.New()
+	app.Use(func(c *fiber.Ctx) error { c.Locals("user_id", "u1"); return c.Next() })
+	app.Post("/bootstrap", bootstrapHandlerFunc(Config{BuildVersion: "0.1.0"}, context.Background()))
+	req := httptest.NewRequest("POST", "/bootstrap", strings.NewReader(validBundleJSON(t)))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := app.Test(req, -1)
+	if err != nil {
+		t.Fatalf("app.Test: %v", err)
+	}
+	if resp.StatusCode != fiber.StatusConflict {
+		t.Fatalf("status = %d, want 409", resp.StatusCode)
+	}
+	var b struct {
+		Code string `json:"code"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&b)
+	if b.Code != "already_paired" {
+		t.Errorf("code = %q, want already_paired", b.Code)
+	}
+	if called {
+		t.Error("federationBootstrap must not run when already paired")
+	}
+	if tok, _, _ := store.Get(); tok != "vet_existing" {
+		t.Errorf("existing token overwritten: %q", tok)
 	}
 }
 

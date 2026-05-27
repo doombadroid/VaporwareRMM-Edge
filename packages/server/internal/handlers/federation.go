@@ -87,6 +87,17 @@ func bootstrapHandlerFunc(cfg Config, serverCtx context.Context) fiber.Handler {
 		if _, err := federation.ValidateBundle(bundle); err != nil {
 			return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 		}
+		// Refuse if already paired — F3 is pair-only; unpair/re-pair is F6.
+		// A second pair would overwrite the live token and, on a later write
+		// failure, clear it and break the working federation (codex round 5).
+		if st := federation.CurrentStatus(); st.Paired {
+			return c.Status(fiber.StatusConflict).JSON(fiber.Map{
+				"error":       "Edge is already paired with Vantage; unpair before pairing again",
+				"code":        "already_paired",
+				"vantage_url": st.VantageURL,
+				"remediation": "unpair ships in F6; for now stop the edge, remove /etc/vaporrmm/federation.json and federation_token.json, then restart",
+			})
+		}
 		userID, _ := c.Locals("user_id").(string)
 		// Detach from the REQUEST context (client disconnect mid-pair must
 		// not abort an in-flight bootstrap — Vantage may consume the
