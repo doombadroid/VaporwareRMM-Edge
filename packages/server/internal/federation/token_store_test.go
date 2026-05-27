@@ -174,6 +174,16 @@ func TestFileTokenStore_Clear_RemovesAllTempSiblings(t *testing.T) {
 	}
 }
 
+func TestFileTokenStore_Clear_MissingDirNotError(t *testing.T) {
+	// A never-paired Edge: the directory was never created. Clear must still
+	// succeed — the post-removal directory fsync must tolerate a missing dir
+	// rather than reporting failure (codex round 7).
+	s := NewFileTokenStore(filepath.Join(t.TempDir(), "never", "exists", "token.json"))
+	if err := s.Clear(); err != nil {
+		t.Fatalf("Clear on never-created store: %v", err)
+	}
+}
+
 func TestFileTokenStore_CorruptFile(t *testing.T) {
 	s := tempStore(t)
 	if err := os.WriteFile(s.path, []byte("{not valid json"), 0o600); err != nil {

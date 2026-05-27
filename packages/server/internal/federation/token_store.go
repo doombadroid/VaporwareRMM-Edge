@@ -132,7 +132,34 @@ func (s *FileTokenStore) Clear() error {
 			errs = append(errs, fmt.Errorf("remove %s: %w", m, err))
 		}
 	}
+	// Flush the parent directory so the unlink(s) are durable: a token file
+	// that reappears after power loss would silently defeat unpair and let a
+	// stale federation token keep authenticating. Same durability contract as
+	// atomicWriteFile (codex round 7). A missing dir means nothing was ever
+	// persisted — not an error.
+	if err := fsyncDir(filepath.Dir(s.path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
+}
+
+// fsyncDir flushes a directory's metadata so a contained create/rename/unlink
+// is durable across power loss. Any caller that mutates directory entries (an
+// atomic rename, or an unlink on unpair) must call this before reporting
+// success.
+func fsyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("federation token store: open dir for fsync: %w", err)
+	}
+	if err := d.Sync(); err != nil {
+		_ = d.Close()
+		return fmt.Errorf("federation token store: directory fsync failed: %w", err)
+	}
+	if err := d.Close(); err != nil {
+		return fmt.Errorf("federation token store: directory close failed: %w", err)
+	}
+	return nil
 }
 
 // atomicWriteFile writes data to <path>.new, fsyncs it, renames it over
@@ -180,16 +207,5 @@ func atomicWriteFile(path string, data []byte) error {
 	// durable across power loss only once the parent directory's metadata
 	// is flushed. Surface failures instead of swallowing them, so Set
 	// never reports success on a half-durable write (codex round-1 #6).
-	d, derr := os.Open(dir)
-	if derr != nil {
-		return fmt.Errorf("federation token store: open dir for fsync: %w", derr)
-	}
-	if err := d.Sync(); err != nil {
-		_ = d.Close()
-		return fmt.Errorf("federation token store: directory fsync failed: %w", err)
-	}
-	if err := d.Close(); err != nil {
-		return fmt.Errorf("federation token store: directory close failed: %w", err)
-	}
-	return nil
+	return fsyncDir(dir)
 }
