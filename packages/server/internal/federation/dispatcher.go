@@ -3,6 +3,7 @@ package federation
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -108,7 +109,36 @@ func (r *Runtime) resumeInFlight(ctx context.Context) {
 			return
 		}
 		for _, cmd := range inFlight {
+			// Codex round 3 #4: if the agent already produced a terminal
+			// result while the dispatcher was down (a restart that lands
+			// after the agent's poll cycle has completed), forward THAT
+			// result instead of unconditionally cancelling+failing the row.
+			// CancelAgentCommand no-ops once status is terminal, and the
+			// blind markFailureAndEmit would clobber a real success/failure
+			// with agent_unreachable.
 			if cmd.AgentCmdID != "" {
+				status, output, exists, gerr := r.commandStore.GetAgentResult(ctx, cmd.AgentCmdID)
+				if gerr != nil {
+					slog.Warn("dispatcher: read agent result during resume",
+						"error", gerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", cmd.AgentCmdID)
+				} else if exists && (status == "completed" || status == "failed") {
+					resultStatus := CommandResultSucceeded
+					if status == "failed" {
+						resultStatus = CommandResultFailed
+					}
+					resultMessage := truncate(output, 512)
+					transitioned, rerr := r.commandStore.MarkResult(ctx, cmd.CorrelationID, resultStatus, resultMessage)
+					if rerr != nil {
+						slog.Error("dispatcher: mark result during resume", "error", rerr, "correlation_id", cmd.CorrelationID)
+					} else if transitioned {
+						auditCommandTransition("command.terminal", cmd.CorrelationID, fmt.Sprintf("status=%s message=%s (resumed)", resultStatus, truncate(resultMessage, 200)))
+						r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, resultStatus, map[string]any{
+							"status":  resultStatus,
+							"message": resultMessage,
+						})
+					}
+					continue
+				}
 				if cerr := r.commandStore.CancelAgentCommand(ctx, cmd.AgentCmdID, "dispatcher restart"); cerr != nil {
 					slog.Warn("dispatcher: cancel orphan agent command",
 						"error", cerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", cmd.AgentCmdID)
@@ -218,7 +248,15 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.CorrelationID, cmd.TargetEndpointID, cmdType, cmdBody)
 	if qerr != nil {
 		slog.Error("dispatcher: queue agent command failed", "error", qerr, "correlation_id", cmd.CorrelationID)
-		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, qerr.Error())
+		// Codex round 3 #2: the target device disappeared between
+		// LookupDevice and the insert tx. Surface as endpoint_unknown so
+		// the operator sees the real cause; agent_unreachable would imply
+		// the agent existed but didn't respond.
+		reason := dispatchFailureAgentUnreachable
+		if errors.Is(qerr, ErrEndpointDisappeared) {
+			reason = dispatchFailureEndpointUnknown
+		}
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, reason, qerr.Error())
 		return
 	}
 	// Signed audit chain entry for the dispatched transition (Decision 8 —
@@ -398,6 +436,21 @@ func (r *Runtime) reEmitStaleEvents(ctx context.Context) {
 		case "delivered_to_endpoint":
 			r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, s.CorrelationID, s.State, nil)
 		case "succeeded", "failed", "cancelled":
+			// Codex round 3 #1: if the local row reached a terminal state
+			// but delivered_to_endpoint was never confirmed by Vantage,
+			// Vantage's state-machine CAS rejects the terminal transition
+			// (it still thinks the command is in 'queued' / pre-delivered).
+			// Replay the missing precursor first; only emit the terminal
+			// once Vantage has accepted delivered_to_endpoint. The terminal
+			// event will then be picked up on the NEXT dispatcher tick when
+			// last_emitted_state has advanced to delivered_to_endpoint. The
+			// cancelled state is a special case — a cancel that fires before
+			// dispatch never traversed delivered_to_endpoint locally and
+			// has no agent-side delivery to replay, so emit it directly.
+			if s.LastEmittedState == "" && s.State != "cancelled" {
+				r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, s.CorrelationID, "delivered_to_endpoint", nil)
+				continue
+			}
 			r.emitLifecycleEvent(ctx, EventCommandResult, s.CorrelationID, s.State, map[string]any{
 				"status":  s.State,
 				"message": s.ResultMessage,

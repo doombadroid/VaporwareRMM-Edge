@@ -89,11 +89,22 @@ func computeTagMembership(ctx context.Context) ([]TagSync, error) {
 		if err := rows.Scan(&id, &tagsCSV); err != nil {
 			return nil, err
 		}
+		// Codex round 3 #3: a CSV like "prod,prod" (manual/imported row,
+		// dedup never enforced at insert time) would append the device id
+		// twice for the same tag. Vantage's wipe-and-replace tx then either
+		// rejects the duplicate (composite-PK violation) or expands the
+		// target set with duplicates on tag-targeted enqueue. Dedupe per
+		// device — a tag → device link is set-valued, not multiset.
+		seen := map[string]struct{}{}
 		for _, raw := range strings.Split(tagsCSV, ",") {
 			tag := strings.TrimSpace(raw)
 			if tag == "" {
 				continue
 			}
+			if _, dup := seen[tag]; dup {
+				continue
+			}
+			seen[tag] = struct{}{}
 			membership[tag] = append(membership[tag], id)
 		}
 	}

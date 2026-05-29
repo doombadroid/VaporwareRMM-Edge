@@ -166,13 +166,29 @@ func (DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, devi
 		return "", fmt.Errorf("commands: queue agent command: begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(db.DB.Q(`
+	// Codex round 3 #2: the INSERT ... SELECT ... FROM devices affects zero
+	// rows if the target device was deleted/deduplicated between LookupDevice
+	// and this tx. Without the RowsAffected check the tx would still commit
+	// (the UPDATE below is unconditional), the dispatcher would emit
+	// delivered_to_endpoint, then fail with agent_unreachable on the
+	// non-existent device_commands row. Surface the missing-endpoint as a
+	// queue failure so the dispatcher's caller marks the command failed with
+	// endpoint_unknown instead of claiming a delivery that never happened.
+	res, err := tx.Exec(db.DB.Q(`
 		INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
 		SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
 		FROM devices d WHERE d.id = ?`),
 		cmdID, deviceID, cmdType, string(payload), now, deviceID,
-	); err != nil {
+	)
+	if err != nil {
 		return "", fmt.Errorf("commands: queue agent command: insert device_commands: %w", err)
+	}
+	ra, raerr := res.RowsAffected()
+	if raerr != nil {
+		return "", fmt.Errorf("commands: queue agent command: rows affected: %w", raerr)
+	}
+	if ra == 0 {
+		return "", ErrEndpointDisappeared
 	}
 	if _, err := tx.Exec(db.DB.Q(`
 		UPDATE commands SET agent_cmd_id = ? WHERE correlation_id = ?`),
@@ -260,7 +276,8 @@ func (DBCommandStore) RecordEmittedState(ctx context.Context, correlationID, sta
 // Edge drains the backlog deterministically.
 func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error) {
 	rows, err := db.DB.Query(`
-		SELECT correlation_id, state, COALESCE(result_status, ''), COALESCE(result_message, '')
+		SELECT correlation_id, state, COALESCE(last_emitted_state, ''),
+		       COALESCE(result_status, ''), COALESCE(result_message, '')
 		FROM commands
 		WHERE state != 'received'
 		  AND (last_emitted_state IS NULL OR last_emitted_state != state)
@@ -273,12 +290,33 @@ func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]Stal
 	out := []StaleEmission{}
 	for rows.Next() {
 		var s StaleEmission
-		if err := rows.Scan(&s.CorrelationID, &s.State, &s.ResultStatus, &s.ResultMessage); err != nil {
+		if err := rows.Scan(&s.CorrelationID, &s.State, &s.LastEmittedState, &s.ResultStatus, &s.ResultMessage); err != nil {
 			return nil, fmt.Errorf("commands: pick stale emissions scan: %w", err)
 		}
 		out = append(out, s)
 	}
 	return out, rows.Err()
+}
+
+// GetAgentResult returns the current device_commands.status + output for the
+// row identified by agentCmdID. exists=false means the row never existed
+// (e.g. its insert was rolled back). Used by resumeInFlight to detect
+// commands the agent completed while the dispatcher was offline so the
+// federation command inherits the real terminal status (codex review of
+// PR #26 round 3 #4).
+func (DBCommandStore) GetAgentResult(ctx context.Context, agentCmdID string) (string, string, bool, error) {
+	var status, output sql.NullString
+	err := db.DB.QueryRow(`
+		SELECT status, COALESCE(output, '')
+		FROM device_commands
+		WHERE id = ?`, agentCmdID).Scan(&status, &output)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", "", false, nil
+	case err != nil:
+		return "", "", false, fmt.Errorf("commands: get agent result %s: %w", agentCmdID, err)
+	}
+	return status.String, output.String, true, nil
 }
 
 // CancelAgentCommand CAS-transitions a 'pending' device_commands row to

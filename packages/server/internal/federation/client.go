@@ -315,6 +315,14 @@ type CommandStore interface {
 	// row is already terminal.
 	CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error
 
+	// GetAgentResult returns the current device_commands.status + output for
+	// agentCmdID. exists=false means the row never existed (e.g. a stale
+	// agent_cmd_id whose insert had been rolled back). Used by resumeInFlight
+	// to detect commands the agent completed while the dispatcher was down
+	// (codex review of PR #26 round 3 #4) so the federation row inherits the
+	// real terminal result instead of being clobbered with agent_unreachable.
+	GetAgentResult(ctx context.Context, agentCmdID string) (status, output string, exists bool, err error)
+
 	// MarkDeliveredToEndpoint transitions commands.state 'received' →
 	// 'delivered_to_endpoint' via CAS (RowsAffected==1 means we won),
 	// stamping delivered_to_endpoint_at = now. Returns false on CAS miss
@@ -382,12 +390,17 @@ type InFlightCommand struct {
 // last_emitted_state. The dispatcher re-emits the appropriate event for
 // the current state; ResultStatus + ResultMessage are populated for
 // terminal states so the retry carries the same payload the original
-// emit would have.
+// emit would have. LastEmittedState lets the dispatcher detect a missing
+// prerequisite event (e.g. terminal state but delivered_to_endpoint was
+// never confirmed) so it can replay precursors in order — Vantage's
+// state-machine CAS rejects out-of-order transitions and would otherwise
+// strand the row permanently (codex review of PR #26 round 3 #1).
 type StaleEmission struct {
-	CorrelationID string
-	State         string
-	ResultStatus  string
-	ResultMessage string
+	CorrelationID    string
+	State            string
+	LastEmittedState string
+	ResultStatus     string
+	ResultMessage    string
 }
 
 // ---- Sentinel errors ----
@@ -437,6 +450,12 @@ var (
 	// ErrProtocolViolation is returned when Vantage's response breaks the F2
 	// contract — e.g. a 200 poll response with no audit_chain_head.
 	ErrProtocolViolation = errors.New("federation: vantage protocol violation")
+	// ErrEndpointDisappeared signals the target device row vanished between
+	// LookupDevice and the QueueAgentCommand insert (codex review of PR #26
+	// round 3 #2). The dispatcher maps it to dispatchFailureEndpointUnknown
+	// so the operator sees the same terminal reason as a fresh
+	// device-unknown lookup miss.
+	ErrEndpointDisappeared = errors.New("federation: target endpoint disappeared during dispatch")
 )
 
 // VersionRefusedError carries Vantage's version-refusal detail (426).

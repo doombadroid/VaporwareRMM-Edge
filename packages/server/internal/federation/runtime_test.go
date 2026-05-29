@@ -82,6 +82,9 @@ func (m *memCommandStore) MarkCancelledIfReceived(_ context.Context, _, _ string
 	return false, nil
 }
 func (m *memCommandStore) CancelAgentCommand(_ context.Context, _, _ string) error { return nil }
+func (m *memCommandStore) GetAgentResult(_ context.Context, _ string) (string, string, bool, error) {
+	return "", "", false, nil
+}
 func (m *memCommandStore) RecordEmittedState(_ context.Context, _, _ string) error { return nil }
 func (m *memCommandStore) PickStaleEmissions(_ context.Context, _ int) ([]StaleEmission, error) {
 	return nil, nil
@@ -302,6 +305,16 @@ func (s *dispatchableCommandStore) CancelAgentCommand(_ context.Context, agentCm
 	return nil
 }
 
+func (s *dispatchableCommandStore) GetAgentResult(_ context.Context, agentCmdID string) (string, string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ac, ok := s.agentCmds[agentCmdID]
+	if !ok {
+		return "", "", false, nil
+	}
+	return ac.status, ac.output, true, nil
+}
+
 func (s *dispatchableCommandStore) RecordEmittedState(_ context.Context, correlationID, state string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -323,10 +336,11 @@ func (s *dispatchableCommandStore) PickStaleEmissions(_ context.Context, limit i
 			continue
 		}
 		out = append(out, StaleEmission{
-			CorrelationID: c.correlationID,
-			State:         c.state,
-			ResultStatus:  c.resultStatus,
-			ResultMessage: c.resultMessage,
+			CorrelationID:    c.correlationID,
+			State:            c.state,
+			LastEmittedState: c.lastEmittedState,
+			ResultStatus:     c.resultStatus,
+			ResultMessage:    c.resultMessage,
 		})
 		if len(out) >= limit {
 			break
