@@ -252,6 +252,23 @@ type CheckpointRecorder interface {
 	RecordVantageChainCheckpoint(seq int64, signature, recordedDuring string) error
 }
 
+// CommandStore abstracts the Edge-side commands table (migration 054).
+// The federation runtime uses it to persist commands received in poll
+// responses (Decision 2 persist-then-ack) and to drive subsequent
+// lifecycle transitions (dispatch, cancel signal, agent result).
+//
+// Returning the subset of correlation_ids that were NEWLY inserted lets
+// the runtime distinguish first-delivery from Vantage re-delivery. Both
+// classes still need to be acked (ack is idempotent at Vantage), but
+// only newly-persisted commands proceed to dispatch.
+type CommandStore interface {
+	// PersistReceived idempotently inserts each command in state 'received'
+	// via INSERT ... ON CONFLICT (correlation_id) DO NOTHING and returns the
+	// correlation_ids that the INSERT actually wrote (i.e., were not
+	// previously present). Order matches the input slice (filtered).
+	PersistReceived(ctx context.Context, cmds []Command) (newCorrelationIDs []string, err error)
+}
+
 // ---- Sentinel errors ----
 //
 // Any new sentinel that federation.Bootstrap (or Register) can surface MUST

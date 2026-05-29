@@ -22,8 +22,9 @@ const DefaultPollInterval = 15 * time.Second
 //
 // Single-process by design (#22 Q10): status lives in process memory.
 type Runtime struct {
-	client   *Client
-	interval time.Duration
+	client       *Client
+	interval     time.Duration
+	commandStore CommandStore
 
 	startMu sync.Mutex
 	cancel  context.CancelFunc
@@ -44,12 +45,23 @@ type Runtime struct {
 }
 
 // NewRuntime builds a Runtime. A non-positive interval uses
-// DefaultPollInterval.
+// DefaultPollInterval. The commandStore is optional — nil disables F4b
+// command persistence and ack (the wiring layer in production sets it;
+// runtime tests that don't exercise commands can leave it nil).
 func NewRuntime(client *Client, interval time.Duration) *Runtime {
 	if interval <= 0 {
 		interval = DefaultPollInterval
 	}
 	return &Runtime{client: client, interval: interval}
+}
+
+// SetCommandStore wires the F4b command persistence layer onto a Runtime
+// before Start is called. Production wiring uses the db-backed store;
+// tests inject in-memory fakes.
+func (r *Runtime) SetCommandStore(s CommandStore) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	r.commandStore = s
 }
 
 // Start launches the poll goroutine. Calling Start on an already-running
@@ -177,15 +189,36 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	}
 	r.recordSuccess()
 
-	// Vantage's chain head is already recorded by Client.Poll. Commands
-	// + cancellation signal are persisted, ack'd, and dispatched in
-	// commit 3 (persist-then-ack) and commit 4 (dispatch). For commit 2
-	// the wire is parsed and the runtime just logs the cardinality so
-	// the contract change is exercised in CI.
-	if len(resp.Commands) > 0 || len(resp.CancelledCorrelationIDs) > 0 {
-		slog.Info("federation poll: received commands and/or cancel signal",
-			"commands", len(resp.Commands),
-			"cancelled", len(resp.CancelledCorrelationIDs),
+	// Vantage's chain head is already recorded by Client.Poll. Now
+	// persist-then-ack the received commands (Decision 2 ordering — if
+	// persist succeeds but ack fails, Vantage re-delivers on the next
+	// poll and the Edge dedupes via correlation_id UNIQUE; if ack
+	// succeeded but persist failed, the row is lost — so persist FIRST).
+	if r.commandStore != nil && len(resp.Commands) > 0 {
+		newIDs, perr := r.commandStore.PersistReceived(ctx, resp.Commands)
+		if perr != nil {
+			slog.Error("federation poll: persist received commands", "error", perr, "count", len(resp.Commands))
+		} else {
+			// Ack EVERY correlation_id in this batch, not just newly-
+			// persisted ones — Vantage's ack endpoint is idempotent and
+			// will benignly no-op re-acks. Acking re-delivered commands
+			// keeps Vantage's view fresh in case the prior ack was lost.
+			ackIDs := make([]string, 0, len(resp.Commands))
+			for _, cmd := range resp.Commands {
+				ackIDs = append(ackIDs, cmd.CorrelationID)
+			}
+			if _, aerr := r.client.AckCommands(ctx, ackIDs); aerr != nil {
+				slog.Error("federation poll: ack commands", "error", aerr,
+					"acked", len(ackIDs), "newly_persisted", len(newIDs))
+				// Recoverable — next poll re-delivers and re-acks.
+			} else if len(newIDs) > 0 {
+				slog.Info("federation poll: persisted new commands", "count", len(newIDs))
+			}
+		}
+	}
+	if len(resp.CancelledCorrelationIDs) > 0 {
+		slog.Info("federation poll: received cancel signal",
+			"count", len(resp.CancelledCorrelationIDs),
 			"cancel_signal_complete", resp.CancelSignalComplete)
 	}
 

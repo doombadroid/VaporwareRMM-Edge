@@ -106,6 +106,7 @@ var (
 // and by Bootstrap after a successful pair.
 func startRuntime(client *Client, interval time.Duration) *Runtime {
 	rt := NewRuntime(client, interval)
+	rt.SetCommandStore(NewDBCommandStore())
 	fedMu.Lock()
 	defer fedMu.Unlock()
 	// Hold fedMu across the whole sequence and publish fedRuntime only AFTER

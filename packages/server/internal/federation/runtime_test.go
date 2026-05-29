@@ -2,6 +2,7 @@ package federation
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -10,6 +11,46 @@ import (
 	"testing"
 	"time"
 )
+
+// memCommandStore is an in-memory CommandStore for runtime tests. Tracks
+// which correlation_ids have been persisted so PersistReceived can return
+// only the newly-inserted subset on each call.
+type memCommandStore struct {
+	mu       sync.Mutex
+	seen     map[string]bool
+	persists [][]Command // history per call
+	err      error       // injected failure
+}
+
+func (m *memCommandStore) PersistReceived(_ context.Context, cmds []Command) ([]string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.seen == nil {
+		m.seen = map[string]bool{}
+	}
+	m.persists = append(m.persists, cmds)
+	newIDs := []string{}
+	for _, cmd := range cmds {
+		if !m.seen[cmd.CorrelationID] {
+			m.seen[cmd.CorrelationID] = true
+			newIDs = append(newIDs, cmd.CorrelationID)
+		}
+	}
+	return newIDs, nil
+}
+
+func (m *memCommandStore) seenIDs() map[string]bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]bool{}
+	for k, v := range m.seen {
+		out[k] = v
+	}
+	return out
+}
 
 // runtimeClient builds a Client whose Poll hits the given handler, with
 // in-memory fakes for the collaborators (no real DB needed).
@@ -295,5 +336,139 @@ func TestRuntime_SendEvent(t *testing.T) {
 	}
 	if len(gotBody) == 0 {
 		t.Errorf("server received empty body")
+	}
+}
+
+// ---- F4b persist-then-ack flow ----
+
+// pollHandlerWithCommands returns a poll handler that hands out the supplied
+// commands once, then empties thereafter (to avoid infinite re-delivery and
+// matching ack count assertions). Also captures ack requests.
+type ackCapture struct {
+	mu      sync.Mutex
+	batches [][]string
+}
+
+func (a *ackCapture) snapshot() [][]string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([][]string, len(a.batches))
+	copy(out, a.batches)
+	return out
+}
+
+func f4bPollAndAckHandler(t *testing.T, firstCommands []Command, ackCap *ackCapture) http.HandlerFunc {
+	var pollCalls int64
+	return func(w http.ResponseWriter, r *http.Request) {
+		t.Helper()
+		switch r.URL.Path {
+		case "/api/edge/poll":
+			cmds := []Command{}
+			if atomic.AddInt64(&pollCalls, 1) == 1 {
+				cmds = firstCommands
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"vantage_version":           "0.1.0",
+				"audit_chain_head":          map[string]any{"seq": 1, "signature": "vansig"},
+				"commands":                  cmds,
+				"cancelled_correlation_ids": []any{},
+				"cancel_signal_complete":    true,
+				"next_poll_after_seconds":   0,
+			})
+		case "/api/edge/commands/ack":
+			var body AckCommandsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ackCap.mu.Lock()
+			ackCap.batches = append(ackCap.batches, body.AckedCorrelationIDs)
+			ackCap.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"acked": len(body.AckedCorrelationIDs)})
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+// TestRuntime_PollPersistsAndAcksCommands: a poll that returns two new
+// commands → both persisted, both correlation_ids acked.
+func TestRuntime_PollPersistsAndAcksCommands(t *testing.T) {
+	ackCap := &ackCapture{}
+	cmds := []Command{
+		{CorrelationID: "cid-A", TargetEndpointID: "host-1", CommandType: "restart_service", CommandParams: json.RawMessage(`{"service_name":"nginx"}`)},
+		{CorrelationID: "cid-B", TargetEndpointID: "host-2", CommandType: "restart_service", CommandParams: json.RawMessage(`{"service_name":"redis"}`)},
+	}
+	c, _ := runtimeClient(t, f4bPollAndAckHandler(t, cmds, ackCap))
+	store := &memCommandStore{}
+	rt := NewRuntime(c, 15*time.Millisecond)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool {
+		seen := store.seenIDs()
+		return seen["cid-A"] && seen["cid-B"]
+	}) {
+		t.Fatalf("commands not persisted; seen=%v", store.seenIDs())
+	}
+	if !waitFor(t, 2*time.Second, func() bool {
+		for _, batch := range ackCap.snapshot() {
+			if len(batch) == 2 && batch[0] == "cid-A" && batch[1] == "cid-B" {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("ack batch not observed: %v", ackCap.snapshot())
+	}
+}
+
+// TestRuntime_PollDeDupesRedeliveredCommands: a poll returning the same
+// commands twice persists each only once (correlation_id UNIQUE / ON CONFLICT
+// DO NOTHING). Both responses still get acked (Decision 2 — re-acks benign).
+func TestRuntime_PollDeDupesRedeliveredCommands(t *testing.T) {
+	ackCap := &ackCapture{}
+	cmd := Command{CorrelationID: "cid-dup", TargetEndpointID: "host-1", CommandType: "restart_service", CommandParams: json.RawMessage(`{"service_name":"nginx"}`)}
+	// Custom handler: returns the same command on EVERY poll.
+	h := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/edge/poll":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"vantage_version":           "0.1.0",
+				"audit_chain_head":          map[string]any{"seq": 1, "signature": "v"},
+				"commands":                  []Command{cmd},
+				"cancelled_correlation_ids": []any{},
+				"cancel_signal_complete":    true,
+				"next_poll_after_seconds":   0,
+			})
+		case "/api/edge/commands/ack":
+			var body AckCommandsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ackCap.mu.Lock()
+			ackCap.batches = append(ackCap.batches, body.AckedCorrelationIDs)
+			ackCap.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"acked": 0})
+		}
+	}
+	c, _ := runtimeClient(t, h)
+	store := &memCommandStore{}
+	rt := NewRuntime(c, 15*time.Millisecond)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	// Wait for at least 3 ack batches (one per poll). Persisted set must
+	// still be exactly {cid-dup} regardless of re-delivery count.
+	if !waitFor(t, 2*time.Second, func() bool {
+		return len(ackCap.snapshot()) >= 3
+	}) {
+		t.Fatalf("not enough acks observed: %v", ackCap.snapshot())
+	}
+	seen := store.seenIDs()
+	if !seen["cid-dup"] || len(seen) != 1 {
+		t.Errorf("persisted set after re-deliveries=%v, want {cid-dup}", seen)
+	}
+	for _, batch := range ackCap.snapshot() {
+		if len(batch) != 1 || batch[0] != "cid-dup" {
+			t.Errorf("ack batch=%v, want [cid-dup] (re-ack is idempotent)", batch)
+		}
 	}
 }
