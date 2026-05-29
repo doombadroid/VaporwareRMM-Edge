@@ -30,8 +30,9 @@ const DispatchPickLimit = 50
 // systemctl restart takes a while. After this elapses the dispatcher marks
 // the command failed with reason "agent_unreachable" — the timeout includes
 // agent crash/network blip recovery paths because Edge has no separate
-// liveness signal.
-const DispatchTimeout = 90 * time.Second
+// liveness signal. Var so dispatcher tests can drop the budget to
+// milliseconds without waiting the production cadence.
+var DispatchTimeout = 90 * time.Second
 
 // commandResultFailedAgentUnreachable + ..._Malformed are the
 // dispatcher-side fallback messages when the agent does not return a usable

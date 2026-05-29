@@ -46,10 +46,11 @@ func resetDevices(t *testing.T) {
 		// DB swap left db.DB pointing at a fresh empty memory DB. Re-init.
 		t.Logf("delete devices initial attempt: %v; re-initing TestMain DB", err)
 		oldDB := db.DB
-		_ = os.Setenv("DATABASE_PATH", ":memory:")
+		_ = os.Setenv("DATABASE_PATH", "file::memory:?cache=shared")
 		if err := db.Init(); err != nil {
 			t.Fatalf("db re-init: %v", err)
 		}
+		db.DB.DB.SetMaxOpenConns(1)
 		if oldDB != nil {
 			_ = oldDB.Close()
 		}

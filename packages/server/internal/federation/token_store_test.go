@@ -25,12 +25,16 @@ func TestMain(m *testing.M) {
 	}
 	// Init an in-memory SQLite for the audit + commands table so the F4b
 	// dispatcher and poll handler can write audit rows without a real DB
-	// (test env). DATABASE_PATH=:memory: keeps everything in-process.
+	// (test env). file::memory:?cache=shared lets multiple driver
+	// connections see the same in-memory DB — :memory: alone is per-
+	// connection and the dispatcher goroutine pool would see different
+	// empty DBs from the goroutine running migrations.
 	if db.DB == nil {
-		_ = os.Setenv("DATABASE_PATH", ":memory:")
+		_ = os.Setenv("DATABASE_PATH", "file::memory:?cache=shared")
 		if err := db.Init(); err != nil {
 			panic(fmt.Sprintf("federation tests: db.Init: %v", err))
 		}
+		db.DB.DB.SetMaxOpenConns(1)
 	}
 	os.Exit(m.Run())
 }
