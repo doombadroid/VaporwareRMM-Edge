@@ -1360,6 +1360,21 @@ func RunMigrations(dialect string) error {
 				WHERE state IN ('received', 'delivered_to_endpoint', 'executing');
 			CREATE INDEX IF NOT EXISTS idx_commands_endpoint ON commands(target_endpoint_id);`,
 		},
+		{
+			Version: "055",
+			Name:    "f4b_commands_last_emitted_state",
+			// F4b lifecycle event outbox (codex review of PR #26 round 1 #4).
+			// Vantage's view of a command lags Edge's local state if a
+			// command.delivered_to_endpoint or command.result event was emit-
+			// attempted while Vantage was temporarily unreachable. Without an
+			// outbox the event is lost and Vantage stays parked on the prior
+			// state even after the local row reached terminal. Tracking the
+			// last successfully-emitted state lets the dispatcher tick
+			// re-attempt every row where the local state has advanced past
+			// what Vantage has been told. NULL = no event for this row has
+			// been emitted yet; non-NULL = the named state was confirmed sent.
+			SQL: `ALTER TABLE commands ADD COLUMN last_emitted_state TEXT;`,
+		},
 	}
 
 	for _, m := range migrations {

@@ -81,6 +81,11 @@ func (m *memCommandStore) MarkResult(_ context.Context, _, _, _ string) (bool, e
 func (m *memCommandStore) MarkCancelledIfReceived(_ context.Context, _, _ string) (bool, error) {
 	return false, nil
 }
+func (m *memCommandStore) CancelAgentCommand(_ context.Context, _, _ string) error { return nil }
+func (m *memCommandStore) RecordEmittedState(_ context.Context, _, _ string) error { return nil }
+func (m *memCommandStore) PickStaleEmissions(_ context.Context, _ int) ([]StaleEmission, error) {
+	return nil, nil
+}
 
 // dispatchableCommandStore is a richer in-memory fake that exercises the
 // dispatcher end-to-end. It maintains a tiny commands table, a fake
@@ -113,6 +118,7 @@ type memCmd struct {
 	resultMessage         string
 	receivedAt            int64
 	deliveredToEndpointAt int64
+	lastEmittedState      string
 }
 
 type memAgentCmd struct {
@@ -281,6 +287,48 @@ func (s *dispatchableCommandStore) MarkResult(_ context.Context, correlationID, 
 	c.resultStatus = status
 	c.resultMessage = message
 	return true, nil
+}
+
+func (s *dispatchableCommandStore) CancelAgentCommand(_ context.Context, agentCmdID, _ string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ac, ok := s.agentCmds[agentCmdID]; ok && ac.status == "pending" {
+		ac.status = "failed"
+	}
+	return nil
+}
+
+func (s *dispatchableCommandStore) RecordEmittedState(_ context.Context, correlationID, state string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.cmds[correlationID]; ok && c.state == state {
+		c.lastEmittedState = state
+	}
+	return nil
+}
+
+func (s *dispatchableCommandStore) PickStaleEmissions(_ context.Context, limit int) ([]StaleEmission, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := []StaleEmission{}
+	for _, c := range s.cmds {
+		if c.state == "received" {
+			continue
+		}
+		if c.lastEmittedState == c.state {
+			continue
+		}
+		out = append(out, StaleEmission{
+			CorrelationID: c.correlationID,
+			State:         c.state,
+			ResultStatus:  c.resultStatus,
+			ResultMessage: c.resultMessage,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
 }
 
 func (s *dispatchableCommandStore) MarkCancelledIfReceived(_ context.Context, correlationID, message string) (bool, error) {

@@ -39,7 +39,7 @@ var DispatchTimeout = 90 * time.Second
 // terminal result. These get into Vantage's audit + operator view via
 // command.result event with status=failed.
 const (
-	dispatchFailureAgentUnreachable    = "agent_unreachable"
+	dispatchFailureAgentUnreachable     = "agent_unreachable"
 	dispatchFailureAgentResultMalformed = "agent_result_malformed"
 	dispatchFailureEndpointUnknown      = "endpoint_unknown"
 	dispatchFailureUnsupportedOSClass   = "unsupported_os_class"
@@ -110,6 +110,13 @@ func (r *Runtime) dispatchTick(ctx context.Context) {
 	if r.commandStore == nil {
 		return
 	}
+	// Always run the outbox retry: stale emissions accumulate while
+	// Vantage is unreachable and need to be drained whenever the next
+	// dispatch tick fires, independent of the cancel-signal gate (the
+	// gate protects against UN-cancelled dispatch; outbox retries are
+	// past-state confirmations that are safe regardless of cancel
+	// signal state).
+	r.reEmitStaleEvents(ctx)
 	// Gate on cancel-signal completeness (Decision 6 / F4b — see
 	// VaporwareRMM-Vantage#4 round 4 #3 + round 5 #1). When the last poll
 	// did NOT carry an authoritative cancel signal, a local 'received' row
@@ -159,19 +166,27 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureUnsupportedOSClass, perr.Error())
 		return
 	}
-	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.TargetEndpointID, cmdType, cmdBody)
-	if qerr != nil {
-		slog.Error("dispatcher: queue agent command failed", "error", qerr, "correlation_id", cmd.CorrelationID)
-		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, qerr.Error())
-		return
-	}
+	// Claim the row BEFORE queuing agent work (codex review of PR #26 round
+	// 1 #2). If we INSERT into device_commands first and then the CAS misses
+	// (concurrent worker, cancel signal between pick and CAS, etc.), an
+	// orphan device_commands row is left in 'pending' and the agent will
+	// still run it on its next poll — double-execute or cancelled-execute.
+	// Doing the CAS first means we own the row before any agent-visible
+	// state exists; on a CAS-miss we return without side effects.
 	transitioned, terr := r.commandStore.MarkDeliveredToEndpoint(ctx, cmd.CorrelationID)
 	if terr != nil {
 		slog.Error("dispatcher: mark delivered_to_endpoint failed", "error", terr, "correlation_id", cmd.CorrelationID)
 		return
 	}
 	if !transitioned {
-		// Concurrent dispatcher worker won — already handled.
+		// Concurrent dispatcher worker won, or row transitioned (e.g.
+		// cancelled) between pick and CAS — no agent-visible work yet.
+		return
+	}
+	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.TargetEndpointID, cmdType, cmdBody)
+	if qerr != nil {
+		slog.Error("dispatcher: queue agent command failed", "error", qerr, "correlation_id", cmd.CorrelationID)
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, qerr.Error())
 		return
 	}
 	// Signed audit chain entry for the dispatched transition (Decision 8 —
@@ -179,13 +194,21 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 	// Vantage via the chain head in subsequent poll requests).
 	auditCommandTransition("command.dispatched", cmd.CorrelationID, fmt.Sprintf("dispatched to endpoint %s as agent_cmd=%s", cmd.TargetEndpointID, agentCmdID))
 	// Push command.delivered_to_endpoint so Vantage's view advances.
-	r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, cmd.CorrelationID, nil)
+	r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, cmd.CorrelationID, "delivered_to_endpoint", nil)
 
 	// Wait for agent result with the global timeout.
 	deadline := time.Now().Add(DispatchTimeout)
 	status, output, werr := r.commandStore.WaitAgentCommand(ctx, agentCmdID, deadline)
 	if werr != nil {
-		// Deadline elapsed or ctx cancelled.
+		// Deadline elapsed or ctx cancelled. Cancel the pending device_
+		// commands row first so a slow agent that polls AFTER our timeout
+		// will not still pick up and run the restart (codex review of
+		// PR #26 round 1 #6). CAS on status='pending' is idempotent —
+		// if the agent already moved it, we no-op.
+		if cerr := r.commandStore.CancelAgentCommand(ctx, agentCmdID, "dispatch timeout"); cerr != nil {
+			slog.Warn("dispatcher: cancel pending agent command failed",
+				"error", cerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", agentCmdID)
+		}
 		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, werr.Error())
 		return
 	}
@@ -212,7 +235,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 	if transitioned2 {
 		// Signed audit chain entry for the terminal transition.
 		auditCommandTransition("command.terminal", cmd.CorrelationID, fmt.Sprintf("status=%s message=%s", resultStatus, truncate(resultMessage, 200)))
-		r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, map[string]any{
+		r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, resultStatus, map[string]any{
 			"status":  resultStatus,
 			"message": resultMessage,
 		})
@@ -235,7 +258,7 @@ func (r *Runtime) markFailureAndEmit(ctx context.Context, correlationID, reason,
 	if transitioned {
 		// Signed audit chain entry for the dispatcher-side failure.
 		auditCommandTransition("command.terminal", correlationID, fmt.Sprintf("status=failed message=%s", truncate(msg, 200)))
-		r.emitLifecycleEvent(ctx, EventCommandResult, correlationID, map[string]any{
+		r.emitLifecycleEvent(ctx, EventCommandResult, correlationID, "failed", map[string]any{
 			"status":  CommandResultFailed,
 			"message": msg,
 		})
@@ -267,11 +290,16 @@ func auditCommandTransition(action, correlationID, details string) {
 }
 
 // emitLifecycleEvent pushes a single command lifecycle event to Vantage
-// out-of-band. Errors are logged but not surfaced — Vantage's events
-// handler is idempotent on the correlation_id so a missed event is
-// recovered on the next push from a subsequent state transition (or via
-// the audit chain in the long run).
-func (r *Runtime) emitLifecycleEvent(ctx context.Context, eventType, correlationID string, payload map[string]any) {
+// out-of-band and records last_emitted_state=newState on a successful 200.
+// On failure the row stays where last_emitted_state was — the dispatcher's
+// reEmitStale tick picks it up and retries until Vantage accepts the
+// event (codex review of PR #26 round 1 #4).
+//
+// newState is the state the event represents (e.g. 'delivered_to_endpoint'
+// for command.delivered_to_endpoint, 'succeeded' for command.result.status=
+// succeeded). For non-terminal-bookkeeping events that do NOT track via
+// last_emitted_state (e.g. an intermediate progress signal), pass "".
+func (r *Runtime) emitLifecycleEvent(ctx context.Context, eventType, correlationID, newState string, payload map[string]any) {
 	var raw json.RawMessage
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -288,13 +316,57 @@ func (r *Runtime) emitLifecycleEvent(ctx context.Context, eventType, correlation
 		Payload:       raw,
 	}
 	if err := r.SendEvent(ctx, evt); err != nil {
-		slog.Warn("dispatcher: send lifecycle event failed", "error", err, "type", eventType, "correlation_id", correlationID)
+		slog.Warn("dispatcher: send lifecycle event failed; will retry on next dispatcher tick",
+			"error", err, "type", eventType, "correlation_id", correlationID)
+		return
+	}
+	if newState != "" && r.commandStore != nil {
+		if err := r.commandStore.RecordEmittedState(ctx, correlationID, newState); err != nil {
+			slog.Warn("dispatcher: record emitted state",
+				"error", err, "state", newState, "correlation_id", correlationID)
+		}
+	}
+}
+
+// reEmitStaleEvents re-attempts lifecycle events for rows whose local
+// state has advanced past last_emitted_state — the outbox retry path for
+// transient Vantage outages (codex review of PR #26 round 1 #4). Called
+// on every dispatcher tick.
+func (r *Runtime) reEmitStaleEvents(ctx context.Context) {
+	if r.commandStore == nil {
+		return
+	}
+	stale, err := r.commandStore.PickStaleEmissions(ctx, DispatchPickLimit)
+	if err != nil {
+		slog.Error("dispatcher: pick stale emissions failed", "error", err)
+		return
+	}
+	for _, s := range stale {
+		switch s.State {
+		case "delivered_to_endpoint":
+			r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, s.CorrelationID, s.State, nil)
+		case "succeeded", "failed", "cancelled":
+			r.emitLifecycleEvent(ctx, EventCommandResult, s.CorrelationID, s.State, map[string]any{
+				"status":  s.State,
+				"message": s.ResultMessage,
+			})
+		default:
+			// 'executing' is currently unused; skip until a future
+			// command type emits it.
+		}
 	}
 }
 
 // buildAgentPayload turns (command_type, os_class, command_params) into the
 // (agent cmd_type, agent cmd_body) pair the existing agent transport
 // understands. F4b ships restart_service only.
+//
+// Agent allowlist is {shell, script, patch_install} — powershell is NOT
+// an accepted type (codex review of PR #26 round 1 #7). Windows targets
+// therefore use shell with a powershell.exe -NonInteractive -Command
+// wrapper: the agent runs cmd.exe /C <body> which dispatches into
+// PowerShell. -NonInteractive ensures no prompt blocks the call and the
+// timeout still applies.
 func buildAgentPayload(commandType, osClass string, params json.RawMessage) (string, string, error) {
 	switch commandType {
 	case "restart_service":
@@ -311,7 +383,7 @@ func buildAgentPayload(commandType, osClass string, params json.RawMessage) (str
 		case "linux-server", "linux-workstation":
 			return "shell", fmt.Sprintf("systemctl restart %s", p.ServiceName), nil
 		case "windows-server", "windows-workstation":
-			return "powershell", fmt.Sprintf("Restart-Service -Name %s -Force", p.ServiceName), nil
+			return "shell", fmt.Sprintf(`powershell.exe -NonInteractive -Command "Restart-Service -Name %s -Force"`, p.ServiceName), nil
 		default:
 			return "", "", fmt.Errorf("restart_service: unsupported os_class %q", osClass)
 		}

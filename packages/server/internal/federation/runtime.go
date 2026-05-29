@@ -218,14 +218,17 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	// persist succeeds but ack fails, Vantage re-delivers on the next
 	// poll and the Edge dedupes via correlation_id UNIQUE; if ack
 	// succeeded but persist failed, the row is lost — so persist FIRST).
-	// Record cancel-signal completeness so the dispatcher can gate its
-	// tick. cancel_signal_complete=false means Vantage withheld this
-	// cycle's signal (DB error or truncation); dispatching a local
-	// 'received' row might run a command that Vantage already cancelled
-	// — see VaporwareRMM-Vantage#4 round 4 #3 / round 5 #1.
-	r.statusMu.Lock()
-	r.cancelSignalComplete = resp.CancelSignalComplete
-	r.statusMu.Unlock()
+	// If Vantage degraded the cancel signal, close the dispatcher gate
+	// IMMEDIATELY so a tick in this poll's window does not dispatch a
+	// row that may already be cancel-targeted. The complete=true case
+	// is handled AFTER the cancel-signal apply loop below — opening the
+	// gate before persisting cancellations would let dispatchTick race
+	// the cancel-apply (codex review of PR #26 round 1 #1).
+	if !resp.CancelSignalComplete {
+		r.statusMu.Lock()
+		r.cancelSignalComplete = false
+		r.statusMu.Unlock()
+	}
 
 	if r.commandStore != nil && len(resp.Commands) > 0 {
 		newIDs, perr := r.commandStore.PersistReceived(ctx, resp.Commands)
@@ -283,7 +286,7 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 				// MarkTerminal's CAS misses because the row is already
 				// cancelled, so the confirmation lands as a confirmed
 				// signal, not a state change.
-				r.emitLifecycleEvent(ctx, EventCommandResult, cid, map[string]any{
+				r.emitLifecycleEvent(ctx, EventCommandResult, cid, "cancelled", map[string]any{
 					"status":  CommandResultCancelled,
 					"message": "edge dropped before dispatch",
 				})
@@ -300,6 +303,17 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	} else if !resp.CancelSignalComplete {
 		slog.Info("federation poll: cancel signal degraded; dispatcher will skip this cycle",
 			"cancel_signal_complete", resp.CancelSignalComplete)
+	}
+
+	// Cancel-apply (above) is now committed. Safe to open the dispatcher
+	// gate. Setting the flag here — AFTER both persist and cancel-apply —
+	// closes the race where a tick that fired during persist could pick a
+	// row that the cancel-apply loop was about to transition (codex
+	// review of PR #26 round 1 #1).
+	if resp.CancelSignalComplete {
+		r.statusMu.Lock()
+		r.cancelSignalComplete = true
+		r.statusMu.Unlock()
 	}
 
 	return time.Duration(resp.NextPollAfterSeconds) * time.Second

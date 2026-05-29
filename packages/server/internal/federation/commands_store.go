@@ -132,21 +132,34 @@ func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string
 	return osClass.String, hostname, true, nil
 }
 
-// QueueAgentCommand mirrors the playbook agent-bridge pattern: insert a
-// device_commands row in 'pending' status. The agent's GET /agent/:hostname/
-// commands handler picks it up on its next poll. payload is a JSON blob
-// keyed by "command" because that is the existing agent contract.
+// QueueAgentCommand inserts a device_commands row in 'pending' status. The
+// agent's GET /agent/:hostname/commands handler picks it up on its next
+// poll. tenantID is read from the device row in the same INSERT (subquery)
+// so the dispatcher does not have to thread tenant context through.
 //
-// tenantID is read from the device row in the same INSERT (subquery) so
-// the dispatcher does not have to thread tenant context through.
+// Payload shape (codex review of PR #26 round 1 #3): the agent decodes
+// device_commands.payload as the full CommandRequest envelope (id, type,
+// payload{command}, created_at) — NOT just {"command": ...}. The dashboard
+// command path already marshals the full envelope; F4b matches that wire
+// shape so real agents accept the command instead of rejecting it as
+// unsupported and timing out as agent_unreachable.
 func (DBCommandStore) QueueAgentCommand(ctx context.Context, deviceID, cmdType, cmdBody string) (string, error) {
 	if cmdBody == "" {
 		return "", fmt.Errorf("commands: queue agent command: empty body (unsupported os_class?)")
 	}
 	cmdID := uuid.New().String()
 	now := time.Now().Unix()
-	payload, _ := json.Marshal(map[string]string{"command": cmdBody})
-	_, err := db.DB.Exec(`
+	envelope := map[string]any{
+		"id":         cmdID,
+		"type":       cmdType,
+		"payload":    map[string]string{"command": cmdBody},
+		"created_at": time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	payload, err := json.Marshal(envelope)
+	if err != nil {
+		return "", fmt.Errorf("commands: queue agent command: marshal payload: %w", err)
+	}
+	_, err = db.DB.Exec(`
 		INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
 		SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
 		FROM devices d WHERE d.id = ?`,
@@ -208,6 +221,67 @@ func (DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID
 		return false, fmt.Errorf("commands: mark delivered_to_endpoint %s: rows affected: %w", correlationID, raerr)
 	}
 	return ra > 0, nil
+}
+
+// RecordEmittedState writes last_emitted_state after a successful event
+// push. CAS on (correlation_id, state) prevents overwriting a later state's
+// emission with a stale earlier one (an in-flight retry that races a fresh
+// transition).
+func (DBCommandStore) RecordEmittedState(ctx context.Context, correlationID, state string) error {
+	_, err := db.DB.Exec(`
+		UPDATE commands SET last_emitted_state = ?
+		WHERE correlation_id = ? AND state = ?`,
+		state, correlationID, state,
+	)
+	if err != nil {
+		return fmt.Errorf("commands: record emitted state %s/%s: %w", correlationID, state, err)
+	}
+	return nil
+}
+
+// PickStaleEmissions returns rows where state has advanced past
+// last_emitted_state. state='received' is excluded — no event is emitted
+// at that point. Ordered by received_at ASC so an offline-then-online
+// Edge drains the backlog deterministically.
+func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error) {
+	rows, err := db.DB.Query(`
+		SELECT correlation_id, state, COALESCE(result_status, ''), COALESCE(result_message, '')
+		FROM commands
+		WHERE state != 'received'
+		  AND (last_emitted_state IS NULL OR last_emitted_state != state)
+		ORDER BY received_at ASC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("commands: pick stale emissions: %w", err)
+	}
+	defer rows.Close()
+	out := []StaleEmission{}
+	for rows.Next() {
+		var s StaleEmission
+		if err := rows.Scan(&s.CorrelationID, &s.State, &s.ResultStatus, &s.ResultMessage); err != nil {
+			return nil, fmt.Errorf("commands: pick stale emissions scan: %w", err)
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// CancelAgentCommand CAS-transitions a 'pending' device_commands row to
+// 'failed'. Prevents a delayed-poll agent from still picking up and running
+// a command that the dispatcher already gave up on (codex review of PR #26
+// round 1 #6).
+func (DBCommandStore) CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error {
+	now := time.Now().Unix()
+	_, err := db.DB.Exec(`
+		UPDATE device_commands
+		SET status = 'failed', output = ?, finished_at = ?
+		WHERE id = ? AND status = 'pending'`,
+		"federation: "+reason, now, agentCmdID,
+	)
+	if err != nil {
+		return fmt.Errorf("commands: cancel agent command %s: %w", agentCmdID, err)
+	}
+	return nil
 }
 
 // MarkCancelledIfReceived CAS-transitions received → cancelled.

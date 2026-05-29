@@ -301,6 +301,14 @@ type CommandStore interface {
 	// — the dispatcher maps that to agent_unreachable.
 	WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (status, output string, err error)
 
+	// CancelAgentCommand transitions a 'pending' device_commands row to
+	// 'failed' so a slow / offline agent that polls AFTER the dispatcher
+	// timed out will not still pick up and run the command. CAS on
+	// status='pending' is idempotent: if the agent already started the row
+	// (status='completed'|'failed'), the no-op is the right outcome — the
+	// row is already terminal.
+	CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error
+
 	// MarkDeliveredToEndpoint transitions commands.state 'received' →
 	// 'delivered_to_endpoint' via CAS (RowsAffected==1 means we won),
 	// stamping delivered_to_endpoint_at = now. Returns false on CAS miss
@@ -322,6 +330,20 @@ type CommandStore interface {
 	// past 'received' (delivered_to_endpoint or beyond) was handed to the
 	// agent and runs to completion (Decision 6 cancel-window cutoff).
 	MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (transitioned bool, err error)
+
+	// RecordEmittedState updates last_emitted_state for a correlation_id
+	// after the matching command.* event has been confirmed by Vantage's
+	// /api/edge/events handler (HTTP 200). Pairs with PickStaleEmissions
+	// for the outbox retry loop (codex review of PR #26 round 1 #4).
+	RecordEmittedState(ctx context.Context, correlationID, state string) error
+
+	// PickStaleEmissions returns rows whose local state has advanced past
+	// last_emitted_state (i.e. an event was attempted while Vantage was
+	// unreachable). The dispatcher tick re-emits the event for each so
+	// Vantage's view of the command converges even after a transient
+	// outage. state='received' is excluded — no event is sent at that
+	// stage.
+	PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error)
 }
 
 // ReceivedCommand is the dispatcher's view of a single state='received' row
@@ -345,6 +367,18 @@ type InFlightCommand struct {
 	CommandType           string
 	CommandParams         json.RawMessage
 	DeliveredToEndpointAt int64
+}
+
+// StaleEmission is one row whose local state has advanced past
+// last_emitted_state. The dispatcher re-emits the appropriate event for
+// the current state; ResultStatus + ResultMessage are populated for
+// terminal states so the retry carries the same payload the original
+// emit would have.
+type StaleEmission struct {
+	CorrelationID string
+	State         string
+	ResultStatus  string
+	ResultMessage string
 }
 
 // ---- Sentinel errors ----

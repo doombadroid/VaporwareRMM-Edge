@@ -74,7 +74,11 @@ func (r *Runtime) tagSyncOnce(ctx context.Context) {
 // the wire bytes are stable across calls for a stable input — easier on
 // Vantage's diff machinery and on integration-test snapshots.
 func computeTagMembership(ctx context.Context) ([]TagSync, error) {
-	rows, err := db.DB.Query(`SELECT id, tags FROM devices`)
+	// COALESCE(tags,'') defends against pre-existing/manual/imported rows
+	// where devices.tags is NULL — Scan into a plain string would otherwise
+	// fail and abort the entire sync (codex review of PR #26 round 1 #5),
+	// stranding Vantage's tag mirror across every device.
+	rows, err := db.DB.Query(`SELECT id, COALESCE(tags, '') FROM devices`)
 	if err != nil {
 		return nil, err
 	}
