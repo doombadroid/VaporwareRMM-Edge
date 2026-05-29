@@ -1,0 +1,304 @@
+package federation
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+)
+
+// DispatchTickInterval is how often the dispatcher polls the commands table
+// for state='received' rows ready to hand to the agent. 2 seconds is short
+// enough to feel responsive to the operator (cancel-via-dashboard converges
+// in one poll cycle) and long enough to avoid pointless DB pressure when
+// idle. Exposed as a var so dispatcher tests can drop the interval to
+// millisecond range without waiting out the production cadence.
+var DispatchTickInterval = 2 * time.Second
+
+// DispatchPickLimit caps how many received rows the dispatcher claims in one
+// tick. Matches Vantage's per-poll delivery cap so a backlog doesn't
+// monopolise one tick.
+const DispatchPickLimit = 50
+
+// DispatchTimeout is the budget from queueing an agent command until the
+// agent reports a terminal status. restart_service is fast (typically <5s);
+// 90s leaves headroom for a heavily-loaded agent or a service whose
+// systemctl restart takes a while. After this elapses the dispatcher marks
+// the command failed with reason "agent_unreachable" — the timeout includes
+// agent crash/network blip recovery paths because Edge has no separate
+// liveness signal.
+const DispatchTimeout = 90 * time.Second
+
+// commandResultFailedAgentUnreachable + ..._Malformed are the
+// dispatcher-side fallback messages when the agent does not return a usable
+// terminal result. These get into Vantage's audit + operator view via
+// command.result event with status=failed.
+const (
+	dispatchFailureAgentUnreachable    = "agent_unreachable"
+	dispatchFailureAgentResultMalformed = "agent_result_malformed"
+	dispatchFailureEndpointUnknown      = "endpoint_unknown"
+	dispatchFailureUnsupportedOSClass   = "unsupported_os_class"
+)
+
+// runDispatcher is the dispatch goroutine. It pulls state='received' rows
+// from the commands table, hands each off to the existing agent transport
+// (device_commands row that the agent polls for), and tracks the lifecycle
+// to a terminal succeeded|failed.
+//
+// One per-tick fan-out: each tick claims up to DispatchPickLimit rows and
+// spawns a worker goroutine per row. Workers self-terminate when the
+// command reaches a terminal state or the timeout elapses. The dispatcher
+// also resumes await for command rows already in 'delivered_to_endpoint'
+// state at startup (process restart recovery).
+//
+// Single-process Edge (#22 Q10): no inter-instance coordination needed.
+// Concurrent ticks across goroutines would risk picking the same row
+// twice — the dispatcher tick itself is serialized, and each row's first
+// state transition is a CAS so a duplicate worker no-ops on its second
+// MarkDeliveredToEndpoint attempt.
+func (r *Runtime) runDispatcher(ctx context.Context) {
+	defer r.wg.Done()
+	ticker := time.NewTicker(DispatchTickInterval)
+	defer ticker.Stop()
+	// Resume any in-flight commands from a prior process. Their
+	// delivered_to_endpoint_at is already stamped, so the timeout maths
+	// stays correct across restart.
+	r.resumeInFlight(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		r.dispatchTick(ctx)
+	}
+}
+
+// resumeInFlight re-spawns waiters for commands left in
+// delivered_to_endpoint state by a prior process. Without this they would
+// sit forever after a crash; the timeout would never fire because nothing
+// reads the row.
+func (r *Runtime) resumeInFlight(ctx context.Context) {
+	if r.commandStore == nil {
+		return
+	}
+	inFlight, err := r.commandStore.PickInFlight(ctx, DispatchPickLimit)
+	if err != nil {
+		slog.Error("dispatcher: resume in-flight pick failed", "error", err)
+		return
+	}
+	for _, cmd := range inFlight {
+		// On restart we don't know the original agent_cmd_id — the
+		// device_commands row is keyed by an opaque uuid that the
+		// dispatcher allocated and didn't persist. Mark these
+		// failed(agent_unreachable) immediately so the operator sees a
+		// terminal state; in practice this is rare (Edge crash during
+		// dispatch), and the alternative (orphan in-flight rows) is
+		// worse than a false-positive timeout.
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable,
+			"dispatcher restart: in-flight command's agent handle was lost")
+	}
+}
+
+// dispatchTick processes one batch of state='received' rows.
+func (r *Runtime) dispatchTick(ctx context.Context) {
+	if r.commandStore == nil {
+		return
+	}
+	received, err := r.commandStore.PickReceived(ctx, DispatchPickLimit)
+	if err != nil {
+		slog.Error("dispatcher: pick received failed", "error", err)
+		return
+	}
+	for _, cmd := range received {
+		// Per-row goroutine so a slow agent does not block sibling rows.
+		r.wg.Add(1)
+		go func(cmd ReceivedCommand) {
+			defer r.wg.Done()
+			r.dispatchOne(ctx, cmd)
+		}(cmd)
+	}
+}
+
+// dispatchOne handles a single received command end-to-end: build agent
+// payload from command_type, queue agent command, wait for terminal, push
+// lifecycle events. Failures along the way mark the command failed with a
+// descriptive reason and emit command.result(failed) so Vantage's view
+// converges with Edge's.
+func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
+	osClass, _, exists, err := r.commandStore.LookupDevice(ctx, cmd.TargetEndpointID)
+	if err != nil {
+		slog.Error("dispatcher: device lookup failed", "error", err, "correlation_id", cmd.CorrelationID)
+		return
+	}
+	if !exists {
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureEndpointUnknown,
+			fmt.Sprintf("device %s not present on this Edge", cmd.TargetEndpointID))
+		return
+	}
+	cmdType, cmdBody, perr := buildAgentPayload(cmd.CommandType, osClass, cmd.CommandParams)
+	if perr != nil {
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureUnsupportedOSClass, perr.Error())
+		return
+	}
+	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.TargetEndpointID, cmdType, cmdBody)
+	if qerr != nil {
+		slog.Error("dispatcher: queue agent command failed", "error", qerr, "correlation_id", cmd.CorrelationID)
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, qerr.Error())
+		return
+	}
+	transitioned, terr := r.commandStore.MarkDeliveredToEndpoint(ctx, cmd.CorrelationID)
+	if terr != nil {
+		slog.Error("dispatcher: mark delivered_to_endpoint failed", "error", terr, "correlation_id", cmd.CorrelationID)
+		return
+	}
+	if !transitioned {
+		// Concurrent dispatcher worker won — already handled.
+		return
+	}
+	// Push command.delivered_to_endpoint so Vantage's view advances.
+	r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, cmd.CorrelationID, nil)
+
+	// Wait for agent result with the global timeout.
+	deadline := time.Now().Add(DispatchTimeout)
+	status, output, werr := r.commandStore.WaitAgentCommand(ctx, agentCmdID, deadline)
+	if werr != nil {
+		// Deadline elapsed or ctx cancelled.
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, werr.Error())
+		return
+	}
+	// Agent reported a terminal status. Map to Edge command result.
+	var resultStatus, resultMessage string
+	switch status {
+	case "completed":
+		resultStatus = CommandResultSucceeded
+		resultMessage = truncate(output, 512)
+	case "failed":
+		resultStatus = CommandResultFailed
+		resultMessage = truncate(output, 512)
+	default:
+		// Should not happen given WaitAgentCommand contract; defensive.
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentResultMalformed,
+			fmt.Sprintf("agent returned non-terminal status %q", status))
+		return
+	}
+	transitioned2, rerr := r.commandStore.MarkResult(ctx, cmd.CorrelationID, resultStatus, resultMessage)
+	if rerr != nil {
+		slog.Error("dispatcher: mark result failed", "error", rerr, "correlation_id", cmd.CorrelationID)
+		return
+	}
+	if transitioned2 {
+		r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, map[string]any{
+			"status":  resultStatus,
+			"message": resultMessage,
+		})
+	}
+}
+
+// markFailureAndEmit is the failure terminal path: CAS-transition the row
+// to failed (no-op if already terminal) and emit command.result(failed).
+// reason becomes the result_message so the operator sees a concrete cause.
+func (r *Runtime) markFailureAndEmit(ctx context.Context, correlationID, reason, detail string) {
+	msg := reason
+	if detail != "" {
+		msg = reason + ": " + truncate(detail, 480)
+	}
+	transitioned, err := r.commandStore.MarkResult(ctx, correlationID, CommandResultFailed, msg)
+	if err != nil {
+		slog.Error("dispatcher: mark failure result failed", "error", err, "correlation_id", correlationID)
+		return
+	}
+	if transitioned {
+		r.emitLifecycleEvent(ctx, EventCommandResult, correlationID, map[string]any{
+			"status":  CommandResultFailed,
+			"message": msg,
+		})
+	}
+}
+
+// emitLifecycleEvent pushes a single command lifecycle event to Vantage
+// out-of-band. Errors are logged but not surfaced — Vantage's events
+// handler is idempotent on the correlation_id so a missed event is
+// recovered on the next push from a subsequent state transition (or via
+// the audit chain in the long run).
+func (r *Runtime) emitLifecycleEvent(ctx context.Context, eventType, correlationID string, payload map[string]any) {
+	var raw json.RawMessage
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			slog.Error("dispatcher: marshal event payload", "error", err, "type", eventType, "correlation_id", correlationID)
+			return
+		}
+		raw = b
+	}
+	evt := Event{
+		CorrelationID: correlationID,
+		Type:          eventType,
+		OccurredAt:    time.Now().Unix(),
+		Payload:       raw,
+	}
+	if err := r.SendEvent(ctx, evt); err != nil {
+		slog.Warn("dispatcher: send lifecycle event failed", "error", err, "type", eventType, "correlation_id", correlationID)
+	}
+}
+
+// buildAgentPayload turns (command_type, os_class, command_params) into the
+// (agent cmd_type, agent cmd_body) pair the existing agent transport
+// understands. F4b ships restart_service only.
+func buildAgentPayload(commandType, osClass string, params json.RawMessage) (string, string, error) {
+	switch commandType {
+	case "restart_service":
+		var p struct {
+			ServiceName string `json:"service_name"`
+		}
+		if err := json.Unmarshal(params, &p); err != nil || p.ServiceName == "" {
+			return "", "", fmt.Errorf("restart_service: missing or invalid service_name")
+		}
+		if !looksSafeServiceName(p.ServiceName) {
+			return "", "", fmt.Errorf("restart_service: service_name contains shell-meaningful characters")
+		}
+		switch osClass {
+		case "linux-server", "linux-workstation":
+			return "shell", fmt.Sprintf("systemctl restart %s", p.ServiceName), nil
+		case "windows-server", "windows-workstation":
+			return "powershell", fmt.Sprintf("Restart-Service -Name %s -Force", p.ServiceName), nil
+		default:
+			return "", "", fmt.Errorf("restart_service: unsupported os_class %q", osClass)
+		}
+	default:
+		return "", "", fmt.Errorf("unknown command_type %q", commandType)
+	}
+}
+
+// looksSafeServiceName mirrors playbooks/restart_service.go: alphanumeric +
+// - _ . @, length-bounded. The Edge already validated this at Vantage
+// enqueue time, but the agent runs the string as a shell argument so we
+// re-check at dispatch time.
+func looksSafeServiceName(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case r >= 'A' && r <= 'Z':
+		case r >= '0' && r <= '9':
+		case r == '-' || r == '_' || r == '.' || r == '@':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// truncate caps a string for inclusion in lifecycle messages. Vantage's
+// command_queue.result_message is a brief operator-facing string; endpoint
+// output stays on the Edge (Q4) so we are free to clip aggressively here.
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.TrimRight(s[:n], "\x00") + "...[truncated]"
+}

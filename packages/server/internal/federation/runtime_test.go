@@ -52,6 +52,394 @@ func (m *memCommandStore) seenIDs() map[string]bool {
 	return out
 }
 
+// The dispatch-side methods below are minimal stubs — they return empty /
+// no-op so the persist-then-ack tests in this file do not engage the
+// dispatcher. Dispatcher-specific tests use a fuller fake configured per-
+// test.
+func (m *memCommandStore) PickReceived(_ context.Context, _ int) ([]ReceivedCommand, error) {
+	return nil, nil
+}
+func (m *memCommandStore) PickInFlight(_ context.Context, _ int) ([]InFlightCommand, error) {
+	return nil, nil
+}
+func (m *memCommandStore) LookupDevice(_ context.Context, _ string) (string, string, bool, error) {
+	return "", "", false, nil
+}
+func (m *memCommandStore) QueueAgentCommand(_ context.Context, _, _, _ string) (string, error) {
+	return "", nil
+}
+func (m *memCommandStore) WaitAgentCommand(_ context.Context, _ string, _ time.Time) (string, string, error) {
+	return "", "", nil
+}
+func (m *memCommandStore) MarkDeliveredToEndpoint(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+func (m *memCommandStore) MarkResult(_ context.Context, _, _, _ string) (bool, error) {
+	return false, nil
+}
+
+// dispatchableCommandStore is a richer in-memory fake that exercises the
+// dispatcher end-to-end. It maintains a tiny commands table, a fake
+// devices table, and a fake device_commands queue.
+type dispatchableCommandStore struct {
+	mu sync.Mutex
+	// Commands keyed by correlation_id.
+	cmds map[string]*memCmd
+	// Devices keyed by id.
+	devices map[string]struct {
+		osClass  string
+		hostname string
+	}
+	// device_commands keyed by id.
+	agentCmds map[string]*memAgentCmd
+	// Capture every lifecycle event posted via the events endpoint of
+	// the test server (set externally).
+	pickReceivedCalls int
+	// Failure injection
+	queueErr error
+}
+
+type memCmd struct {
+	correlationID         string
+	targetEndpointID      string
+	commandType           string
+	commandParams         json.RawMessage
+	state                 string // received | delivered_to_endpoint | succeeded | failed | cancelled
+	resultStatus          string
+	resultMessage         string
+	receivedAt            int64
+	deliveredToEndpointAt int64
+}
+
+type memAgentCmd struct {
+	deviceID string
+	cmdType  string
+	body     string
+	status   string // pending | completed | failed
+	output   string
+}
+
+func newDispatchableStore() *dispatchableCommandStore {
+	return &dispatchableCommandStore{
+		cmds: map[string]*memCmd{},
+		devices: map[string]struct {
+			osClass  string
+			hostname string
+		}{},
+		agentCmds: map[string]*memAgentCmd{},
+	}
+}
+
+func (s *dispatchableCommandStore) seedReceived(c ReceivedCommand) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cmds[c.CorrelationID] = &memCmd{
+		correlationID:    c.CorrelationID,
+		targetEndpointID: c.TargetEndpointID,
+		commandType:      c.CommandType,
+		commandParams:    c.CommandParams,
+		state:            "received",
+		receivedAt:       c.ReceivedAt,
+	}
+}
+
+func (s *dispatchableCommandStore) seedDevice(id, osClass, hostname string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.devices[id] = struct {
+		osClass  string
+		hostname string
+	}{osClass, hostname}
+}
+
+// Simulate the agent reporting back on a queued device command.
+func (s *dispatchableCommandStore) finishAgentCmd(id, status, output string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ac, ok := s.agentCmds[id]; ok {
+		ac.status = status
+		ac.output = output
+	}
+}
+
+// CommandStore implementation
+func (s *dispatchableCommandStore) PersistReceived(_ context.Context, _ []Command) ([]string, error) {
+	return nil, nil
+}
+
+func (s *dispatchableCommandStore) PickReceived(_ context.Context, limit int) ([]ReceivedCommand, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pickReceivedCalls++
+	out := []ReceivedCommand{}
+	for _, c := range s.cmds {
+		if c.state != "received" {
+			continue
+		}
+		out = append(out, ReceivedCommand{
+			CorrelationID:    c.correlationID,
+			TargetEndpointID: c.targetEndpointID,
+			CommandType:      c.commandType,
+			CommandParams:    c.commandParams,
+			ReceivedAt:       c.receivedAt,
+		})
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (s *dispatchableCommandStore) PickInFlight(_ context.Context, _ int) ([]InFlightCommand, error) {
+	return nil, nil
+}
+
+func (s *dispatchableCommandStore) LookupDevice(_ context.Context, deviceID string) (string, string, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, ok := s.devices[deviceID]
+	if !ok {
+		return "", "", false, nil
+	}
+	return d.osClass, d.hostname, true, nil
+}
+
+func (s *dispatchableCommandStore) QueueAgentCommand(_ context.Context, deviceID, cmdType, body string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queueErr != nil {
+		return "", s.queueErr
+	}
+	id := "agentcmd-" + deviceID + "-" + cmdType
+	s.agentCmds[id] = &memAgentCmd{deviceID: deviceID, cmdType: cmdType, body: body, status: "pending"}
+	return id, nil
+}
+
+func (s *dispatchableCommandStore) WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (string, string, error) {
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		default:
+		}
+		s.mu.Lock()
+		ac, ok := s.agentCmds[agentCmdID]
+		if ok && (ac.status == "completed" || ac.status == "failed") {
+			st, out := ac.status, ac.output
+			s.mu.Unlock()
+			return st, out, nil
+		}
+		s.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	return "", "", errors.New("wait agent command: deadline elapsed")
+}
+
+func (s *dispatchableCommandStore) MarkDeliveredToEndpoint(_ context.Context, correlationID string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.cmds[correlationID]
+	if !ok || c.state != "received" {
+		return false, nil
+	}
+	c.state = "delivered_to_endpoint"
+	c.deliveredToEndpointAt = time.Now().Unix()
+	return true, nil
+}
+
+func (s *dispatchableCommandStore) MarkResult(_ context.Context, correlationID, status, message string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.cmds[correlationID]
+	if !ok {
+		return false, nil
+	}
+	if c.state == "succeeded" || c.state == "failed" || c.state == "cancelled" {
+		return false, nil
+	}
+	c.state = status
+	c.resultStatus = status
+	c.resultMessage = message
+	return true, nil
+}
+
+func (s *dispatchableCommandStore) cmdState(correlationID string) (string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.cmds[correlationID]
+	if !ok {
+		return "missing", ""
+	}
+	return c.state, c.resultMessage
+}
+
+// eventCapture aggregates events.go pushes from the dispatcher.
+type eventCapture struct {
+	mu sync.Mutex
+	es []Event
+}
+
+func (e *eventCapture) snapshot() []Event {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]Event, len(e.es))
+	copy(out, e.es)
+	return out
+}
+
+// f4bDispatchHandler routes /api/edge/events to the capture, /api/edge/poll
+// to a noop response (commands handled via the store).
+func f4bDispatchHandler(ec *eventCapture) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/edge/poll":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"vantage_version":           "0.1.0",
+				"audit_chain_head":          map[string]any{"seq": 1, "signature": "v"},
+				"commands":                  []any{},
+				"cancelled_correlation_ids": []any{},
+				"cancel_signal_complete":    true,
+				"next_poll_after_seconds":   0,
+			})
+		case "/api/edge/events":
+			var body EventsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ec.mu.Lock()
+			ec.es = append(ec.es, body.Events...)
+			ec.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"accepted": len(body.Events), "rejected": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+// withFastDispatcher temporarily shortens the dispatch tick so tests do not
+// have to wait the 2s production cadence.
+func withFastDispatcher(t *testing.T) {
+	t.Helper()
+	orig := DispatchTickInterval
+	DispatchTickInterval = 5 * time.Millisecond
+	t.Cleanup(func() { DispatchTickInterval = orig })
+}
+
+// TestDispatcher_RestartServiceLinux_Succeeds: agent reports completed →
+// command transitions delivered_to_endpoint → succeeded; both lifecycle
+// events emitted.
+func TestDispatcher_RestartServiceLinux_Succeeds(t *testing.T) {
+	withFastDispatcher(t)
+	ec := &eventCapture{}
+	c, _ := runtimeClient(t, f4bDispatchHandler(ec))
+	store := newDispatchableStore()
+	store.seedDevice("host-1", "linux-server", "host1.example")
+	store.seedReceived(ReceivedCommand{
+		CorrelationID:    "cid-ok",
+		TargetEndpointID: "host-1",
+		CommandType:      "restart_service",
+		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
+	})
+	rt := NewRuntime(c, time.Hour) // long poll interval; we only test dispatcher
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	// Wait for dispatcher to queue the agent command, then complete it.
+	if !waitFor(t, 2*time.Second, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		_, ok := store.agentCmds["agentcmd-host-1-shell"]
+		return ok
+	}) {
+		t.Fatalf("agent command not queued")
+	}
+	store.finishAgentCmd("agentcmd-host-1-shell", "completed", "ok")
+
+	if !waitFor(t, 2*time.Second, func() bool {
+		st, _ := store.cmdState("cid-ok")
+		return st == "succeeded"
+	}) {
+		st, msg := store.cmdState("cid-ok")
+		t.Fatalf("command did not reach succeeded: state=%s msg=%s", st, msg)
+	}
+	if !waitFor(t, 2*time.Second, func() bool {
+		hasD, hasR := false, false
+		for _, e := range ec.snapshot() {
+			if e.CorrelationID != "cid-ok" {
+				continue
+			}
+			if e.Type == EventCommandDeliveredToEndpoint {
+				hasD = true
+			}
+			if e.Type == EventCommandResult {
+				hasR = true
+			}
+		}
+		return hasD && hasR
+	}) {
+		t.Errorf("lifecycle events missing: %+v", ec.snapshot())
+	}
+}
+
+// TestDispatcher_EndpointUnknown_Fails: a target_endpoint_id with no
+// matching device row fails the command immediately with reason
+// endpoint_unknown.
+func TestDispatcher_EndpointUnknown_Fails(t *testing.T) {
+	withFastDispatcher(t)
+	ec := &eventCapture{}
+	c, _ := runtimeClient(t, f4bDispatchHandler(ec))
+	store := newDispatchableStore()
+	store.seedReceived(ReceivedCommand{
+		CorrelationID:    "cid-unknown",
+		TargetEndpointID: "no-such-host",
+		CommandType:      "restart_service",
+		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
+	})
+	rt := NewRuntime(c, time.Hour)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool {
+		st, _ := store.cmdState("cid-unknown")
+		return st == "failed"
+	}) {
+		st, msg := store.cmdState("cid-unknown")
+		t.Fatalf("expected failed for unknown endpoint, got state=%s msg=%s", st, msg)
+	}
+	_, msg := store.cmdState("cid-unknown")
+	if msg == "" || msg[:len("endpoint_unknown")] != "endpoint_unknown" {
+		t.Errorf("result_message=%q, want endpoint_unknown prefix", msg)
+	}
+}
+
+// TestDispatcher_UnsupportedOSClass_Fails: a device whose os_class is not
+// in the restart_service support list fails with unsupported_os_class.
+func TestDispatcher_UnsupportedOSClass_Fails(t *testing.T) {
+	withFastDispatcher(t)
+	ec := &eventCapture{}
+	c, _ := runtimeClient(t, f4bDispatchHandler(ec))
+	store := newDispatchableStore()
+	store.seedDevice("host-mac", "darwin", "mac.example")
+	store.seedReceived(ReceivedCommand{
+		CorrelationID:    "cid-mac",
+		TargetEndpointID: "host-mac",
+		CommandType:      "restart_service",
+		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
+	})
+	rt := NewRuntime(c, time.Hour)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	if !waitFor(t, 2*time.Second, func() bool {
+		st, _ := store.cmdState("cid-mac")
+		return st == "failed"
+	}) {
+		st, msg := store.cmdState("cid-mac")
+		t.Fatalf("expected failed for unsupported os_class, got state=%s msg=%s", st, msg)
+	}
+}
+
 // runtimeClient builds a Client whose Poll hits the given handler, with
 // in-memory fakes for the collaborators (no real DB needed).
 func runtimeClient(t *testing.T, h http.HandlerFunc) (*Client, *memTokenStore) {

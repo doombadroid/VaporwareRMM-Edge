@@ -267,6 +267,76 @@ type CommandStore interface {
 	// correlation_ids that the INSERT actually wrote (i.e., were not
 	// previously present). Order matches the input slice (filtered).
 	PersistReceived(ctx context.Context, cmds []Command) (newCorrelationIDs []string, err error)
+
+	// PickReceived returns up to limit commands currently in state 'received'
+	// that the dispatcher should hand to the agent. The rows are NOT
+	// transitioned here — MarkDeliveredToEndpoint does that under CAS. The
+	// dispatcher reads command_params + target_endpoint_id to build the
+	// agent-side payload.
+	PickReceived(ctx context.Context, limit int) ([]ReceivedCommand, error)
+
+	// PickInFlight returns commands currently in state 'delivered_to_endpoint'
+	// whose result is being awaited. delivered_to_endpoint_at is exposed so
+	// the dispatcher can apply the agent_unreachable timeout consistently
+	// across restarts.
+	PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error)
+
+	// LookupDevice returns the OS class and hostname for the device named
+	// by deviceID (target_endpoint_id at Vantage). exists=false means the
+	// device row does not exist on this Edge — the dispatcher fails the
+	// command with reason "endpoint_unknown" rather than holding it in
+	// 'received' forever.
+	LookupDevice(ctx context.Context, deviceID string) (osClass, hostname string, exists bool, err error)
+
+	// QueueAgentCommand inserts a row into device_commands so the next
+	// agent poll for deviceID picks it up. Returns the device_commands.id
+	// that the dispatcher uses with WaitAgentCommand. The agent-side
+	// transport is the existing pre-federation device_commands table; F4b
+	// does NOT introduce a new agent RPC.
+	QueueAgentCommand(ctx context.Context, deviceID, cmdType, cmdBody string) (agentCmdID string, err error)
+
+	// WaitAgentCommand polls device_commands by agentCmdID until status is
+	// 'completed' or 'failed', or the deadline elapses. Returns the agent's
+	// reported status + output. A deadline timeout returns ("", "", error)
+	// — the dispatcher maps that to agent_unreachable.
+	WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (status, output string, err error)
+
+	// MarkDeliveredToEndpoint transitions commands.state 'received' →
+	// 'delivered_to_endpoint' via CAS (RowsAffected==1 means we won),
+	// stamping delivered_to_endpoint_at = now. Returns false on CAS miss
+	// so the dispatcher can skip the rest of its per-row work without
+	// surfacing it as an error.
+	MarkDeliveredToEndpoint(ctx context.Context, correlationID string) (transitioned bool, err error)
+
+	// MarkResult transitions any non-terminal state →
+	// succeeded|failed|cancelled, setting result_status + result_message +
+	// terminal_at. CAS-misses are benign (already terminal); the
+	// transitioned bool tells the dispatcher whether to push the
+	// command.result event.
+	MarkResult(ctx context.Context, correlationID, status, message string) (transitioned bool, err error)
+}
+
+// ReceivedCommand is the dispatcher's view of a single state='received' row
+// picked for delivery to the agent. The command_params are the raw bytes
+// the dispatcher type-asserts per command_type.
+type ReceivedCommand struct {
+	CorrelationID    string
+	TargetEndpointID string
+	CommandType      string
+	CommandParams    json.RawMessage
+	ReceivedAt       int64
+}
+
+// InFlightCommand is the dispatcher's view of a state='delivered_to_endpoint'
+// row whose agent result is still being awaited. The dispatcher uses
+// DeliveredToEndpointAt to enforce the dispatch-to-result timeout across
+// process restarts.
+type InFlightCommand struct {
+	CorrelationID         string
+	TargetEndpointID      string
+	CommandType           string
+	CommandParams         json.RawMessage
+	DeliveredToEndpointAt int64
 }
 
 // ---- Sentinel errors ----

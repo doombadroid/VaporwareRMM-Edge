@@ -65,7 +65,9 @@ func (r *Runtime) SetCommandStore(s CommandStore) {
 }
 
 // Start launches the poll goroutine. Calling Start on an already-running
-// runtime is a no-op.
+// runtime is a no-op. If a CommandStore is configured, also launches the
+// dispatcher goroutine that drains state='received' commands to the agent
+// (F4b commit 4).
 func (r *Runtime) Start(ctx context.Context) {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
@@ -77,6 +79,10 @@ func (r *Runtime) Start(ctx context.Context) {
 	r.running = true
 	r.wg.Add(1)
 	go r.run(cctx)
+	if r.commandStore != nil {
+		r.wg.Add(1)
+		go r.runDispatcher(cctx)
+	}
 }
 
 // Stop cancels the poll goroutine and waits for it to exit. Safe to call

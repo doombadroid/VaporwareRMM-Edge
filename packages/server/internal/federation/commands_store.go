@@ -2,10 +2,15 @@ package federation
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"vaporrmm/server/internal/db"
+
+	"github.com/google/uuid"
 )
 
 // DBCommandStore is the production CommandStore: a thin adapter over the
@@ -55,4 +60,174 @@ func (DBCommandStore) PersistReceived(ctx context.Context, cmds []Command) ([]st
 		}
 	}
 	return newIDs, nil
+}
+
+// PickReceived returns up to limit state='received' commands ordered by
+// received_at ASC so older rows drain first.
+func (DBCommandStore) PickReceived(ctx context.Context, limit int) ([]ReceivedCommand, error) {
+	rows, err := db.DB.Query(`
+		SELECT correlation_id, target_endpoint_id, command_type, command_params, received_at
+		FROM commands
+		WHERE state = 'received'
+		ORDER BY received_at ASC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("commands: pick received: %w", err)
+	}
+	defer rows.Close()
+	out := []ReceivedCommand{}
+	for rows.Next() {
+		var cmd ReceivedCommand
+		var params string
+		if err := rows.Scan(&cmd.CorrelationID, &cmd.TargetEndpointID, &cmd.CommandType, &params, &cmd.ReceivedAt); err != nil {
+			return nil, fmt.Errorf("commands: pick received scan: %w", err)
+		}
+		cmd.CommandParams = json.RawMessage(params)
+		out = append(out, cmd)
+	}
+	return out, rows.Err()
+}
+
+// PickInFlight returns commands awaiting agent result.
+func (DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error) {
+	rows, err := db.DB.Query(`
+		SELECT correlation_id, target_endpoint_id, command_type, command_params, delivered_to_endpoint_at
+		FROM commands
+		WHERE state = 'delivered_to_endpoint'
+		ORDER BY delivered_to_endpoint_at ASC
+		LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("commands: pick in-flight: %w", err)
+	}
+	defer rows.Close()
+	out := []InFlightCommand{}
+	for rows.Next() {
+		var cmd InFlightCommand
+		var params string
+		var dteAt sql.NullInt64
+		if err := rows.Scan(&cmd.CorrelationID, &cmd.TargetEndpointID, &cmd.CommandType, &params, &dteAt); err != nil {
+			return nil, fmt.Errorf("commands: pick in-flight scan: %w", err)
+		}
+		cmd.CommandParams = json.RawMessage(params)
+		if dteAt.Valid {
+			cmd.DeliveredToEndpointAt = dteAt.Int64
+		}
+		out = append(out, cmd)
+	}
+	return out, rows.Err()
+}
+
+// LookupDevice resolves target_endpoint_id → (os_class, hostname). The
+// hostname is the agent-poll path's :hostname segment (devices.hostname).
+func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string, string, bool, error) {
+	var osClass sql.NullString
+	var hostname string
+	err := db.DB.QueryRow(`SELECT os_class, hostname FROM devices WHERE id = ?`, deviceID).Scan(&osClass, &hostname)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", "", false, nil
+	case err != nil:
+		return "", "", false, fmt.Errorf("commands: lookup device %s: %w", deviceID, err)
+	}
+	return osClass.String, hostname, true, nil
+}
+
+// QueueAgentCommand mirrors the playbook agent-bridge pattern: insert a
+// device_commands row in 'pending' status. The agent's GET /agent/:hostname/
+// commands handler picks it up on its next poll. payload is a JSON blob
+// keyed by "command" because that is the existing agent contract.
+//
+// tenantID is read from the device row in the same INSERT (subquery) so
+// the dispatcher does not have to thread tenant context through.
+func (DBCommandStore) QueueAgentCommand(ctx context.Context, deviceID, cmdType, cmdBody string) (string, error) {
+	if cmdBody == "" {
+		return "", fmt.Errorf("commands: queue agent command: empty body (unsupported os_class?)")
+	}
+	cmdID := uuid.New().String()
+	now := time.Now().Unix()
+	payload, _ := json.Marshal(map[string]string{"command": cmdBody})
+	_, err := db.DB.Exec(`
+		INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
+		SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
+		FROM devices d WHERE d.id = ?`,
+		cmdID, deviceID, cmdType, string(payload), now, deviceID,
+	)
+	if err != nil {
+		return "", fmt.Errorf("commands: queue agent command: %w", err)
+	}
+	return cmdID, nil
+}
+
+// WaitAgentCommand polls device_commands.status with exponential backoff
+// (500ms → 1s → 2s → 4s cap) — same shape as the playbook bridge so a
+// 100-concurrent-dispatch storm does not flood the DB. Returns the status
+// + output; a deadline elapse returns (last_status, "", deadline-error).
+func (DBCommandStore) WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (string, string, error) {
+	wait := 500 * time.Millisecond
+	const maxWait = 4 * time.Second
+	var lastStatus string
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return lastStatus, "", ctx.Err()
+		default:
+		}
+		var status, output sql.NullString
+		if err := db.DB.QueryRow(`SELECT status, COALESCE(output,'') FROM device_commands WHERE id = ?`, agentCmdID).Scan(&status, &output); err != nil {
+			return lastStatus, "", fmt.Errorf("commands: wait agent command: %w", err)
+		}
+		lastStatus = status.String
+		if status.String == "completed" || status.String == "failed" {
+			return status.String, output.String, nil
+		}
+		time.Sleep(wait)
+		if wait < maxWait {
+			wait *= 2
+			if wait > maxWait {
+				wait = maxWait
+			}
+		}
+	}
+	return lastStatus, "", fmt.Errorf("commands: wait agent command %s: deadline elapsed (last status=%s)", agentCmdID, lastStatus)
+}
+
+// MarkDeliveredToEndpoint CAS-transitions received → delivered_to_endpoint.
+func (DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID string) (bool, error) {
+	now := time.Now().Unix()
+	res, err := db.DB.Exec(`
+		UPDATE commands
+		SET state = 'delivered_to_endpoint', delivered_to_endpoint_at = ?
+		WHERE correlation_id = ? AND state = 'received'`,
+		now, correlationID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("commands: mark delivered_to_endpoint %s: %w", correlationID, err)
+	}
+	ra, raerr := res.RowsAffected()
+	if raerr != nil {
+		return false, fmt.Errorf("commands: mark delivered_to_endpoint %s: rows affected: %w", correlationID, raerr)
+	}
+	return ra > 0, nil
+}
+
+// MarkResult CAS-transitions any non-terminal state → succeeded|failed|cancelled.
+func (DBCommandStore) MarkResult(ctx context.Context, correlationID, status, message string) (bool, error) {
+	if status != "succeeded" && status != "failed" && status != "cancelled" {
+		return false, fmt.Errorf("commands: mark result %s: invalid status %q", correlationID, status)
+	}
+	now := time.Now().Unix()
+	res, err := db.DB.Exec(`
+		UPDATE commands
+		SET state = ?, result_status = ?, result_message = ?, terminal_at = ?
+		WHERE correlation_id = ? AND state NOT IN ('succeeded', 'failed', 'cancelled')`,
+		status, status, message, now, correlationID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("commands: mark result %s: %w", correlationID, err)
+	}
+	ra, raerr := res.RowsAffected()
+	if raerr != nil {
+		return false, fmt.Errorf("commands: mark result %s: rows affected: %w", correlationID, raerr)
+	}
+	return ra > 0, nil
 }
