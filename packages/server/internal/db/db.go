@@ -1375,6 +1375,21 @@ func RunMigrations(dialect string) error {
 			// been emitted yet; non-NULL = the named state was confirmed sent.
 			SQL: `ALTER TABLE commands ADD COLUMN last_emitted_state TEXT;`,
 		},
+		{
+			Version: "056",
+			Name:    "f4b_commands_agent_cmd_id",
+			// F4b orphan recovery (codex review of PR #26 round 2 #2).
+			// Without persisting the device_commands.id assigned during
+			// QueueAgentCommand, a process restart between MarkDelivered-
+			// ToEndpoint and the agent's terminal result leaves the
+			// pending device_commands row in place; the agent on its next
+			// poll would still run the command even though Edge already
+			// marked the federation command failed(agent_unreachable).
+			// Storing the agent_cmd_id lets resumeInFlight call
+			// CancelAgentCommand on the orphan before terminal-failing
+			// the row.
+			SQL: `ALTER TABLE commands ADD COLUMN agent_cmd_id TEXT;`,
+		},
 	}
 
 	for _, m := range migrations {

@@ -41,6 +41,15 @@ type Runtime struct {
 	pollCount            int
 	recoveryRequired     bool
 	cancelSignalComplete bool
+	lastPollSucceededAt  time.Time
+
+	// dispatchSignal nudges the dispatcher to run a tick immediately
+	// after pollOnce commits persist + cancel-apply. The dispatcher's
+	// timer fallback (DispatchTickInterval) covers outbox retry while
+	// polls are quiet; this channel closes the cancel-vs-tick race by
+	// aligning dispatch to fresh poll state (codex review of PR #26
+	// round 2 #3).
+	dispatchSignal chan struct{}
 
 	// onPollComplete, when non-nil, fires after each poll cycle finishes
 	// (success or failure). Test-only synchronisation hook.
@@ -64,7 +73,11 @@ func NewRuntime(client *Client, interval time.Duration) *Runtime {
 	if interval <= 0 {
 		interval = DefaultPollInterval
 	}
-	return &Runtime{client: client, interval: interval}
+	return &Runtime{
+		client:         client,
+		interval:       interval,
+		dispatchSignal: make(chan struct{}, 1),
+	}
 }
 
 // SetCommandStore wires the F4b command persistence layer onto a Runtime
@@ -218,13 +231,16 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	// persist succeeds but ack fails, Vantage re-delivers on the next
 	// poll and the Edge dedupes via correlation_id UNIQUE; if ack
 	// succeeded but persist failed, the row is lost — so persist FIRST).
+	// CancelSignalComplete is a *bool — Client.Poll validates non-nil
+	// before returning, so deref is safe here.
+	cancelComplete := *resp.CancelSignalComplete
 	// If Vantage degraded the cancel signal, close the dispatcher gate
 	// IMMEDIATELY so a tick in this poll's window does not dispatch a
 	// row that may already be cancel-targeted. The complete=true case
 	// is handled AFTER the cancel-signal apply loop below — opening the
 	// gate before persisting cancellations would let dispatchTick race
 	// the cancel-apply (codex review of PR #26 round 1 #1).
-	if !resp.CancelSignalComplete {
+	if !cancelComplete {
 		r.statusMu.Lock()
 		r.cancelSignalComplete = false
 		r.statusMu.Unlock()
@@ -298,22 +314,35 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 			slog.Info("federation poll: applied cancel signal",
 				"cancelled", cancelled,
 				"ignored_past_received", ignored,
-				"cancel_signal_complete", resp.CancelSignalComplete)
+				"cancel_signal_complete", cancelComplete)
 		}
-	} else if !resp.CancelSignalComplete {
+	} else if !cancelComplete {
 		slog.Info("federation poll: cancel signal degraded; dispatcher will skip this cycle",
-			"cancel_signal_complete", resp.CancelSignalComplete)
+			"cancel_signal_complete", cancelComplete)
 	}
 
 	// Cancel-apply (above) is now committed. Safe to open the dispatcher
 	// gate. Setting the flag here — AFTER both persist and cancel-apply —
 	// closes the race where a tick that fired during persist could pick a
 	// row that the cancel-apply loop was about to transition (codex
-	// review of PR #26 round 1 #1).
-	if resp.CancelSignalComplete {
+	// review of PR #26 round 1 #1). Also stamp lastPollSucceededAt so the
+	// dispatcher tick can gate on poll-recency (codex PR #26 round 2 #3 —
+	// the sticky flag would otherwise allow dispatch ticks long after a
+	// successful poll, missing fresh cancellations Vantage committed in
+	// the meantime).
+	if cancelComplete {
 		r.statusMu.Lock()
 		r.cancelSignalComplete = true
+		r.lastPollSucceededAt = time.Now()
 		r.statusMu.Unlock()
+		// Signal the dispatcher to run a tick now that the poll's
+		// cancel-apply is durable. The dispatcher's separate timer
+		// fallback (DispatchTickInterval) still fires for outbox retry
+		// when polls go quiet.
+		select {
+		case r.dispatchSignal <- struct{}{}:
+		default:
+		}
 	}
 
 	return time.Duration(resp.NextPollAfterSeconds) * time.Second
@@ -375,6 +404,19 @@ func (r *Runtime) CancelSignalComplete() bool {
 	r.statusMu.RLock()
 	defer r.statusMu.RUnlock()
 	return r.cancelSignalComplete
+}
+
+// LastPollSucceededAt returns the wall-clock time of the most recent
+// poll that returned a complete cancel signal. The dispatcher tick uses
+// this to refuse stale dispatches — between polls the gate is true (last
+// poll was healthy), but the operator may have cancelled a command at
+// Vantage after the poll committed; without a recency check the
+// dispatcher would still dispatch a row whose cancellation arrives in
+// the NEXT poll (codex review of PR #26 round 2 #3).
+func (r *Runtime) LastPollSucceededAt() time.Time {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.lastPollSucceededAt
 }
 
 // LastSuccessfulSync returns the time of the most recent successful poll

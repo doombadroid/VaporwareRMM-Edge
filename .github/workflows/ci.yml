@@ -589,7 +589,12 @@ jobs:
           format: 'table'
           output: 'trivy-fs-results.txt'
 
+      # Codex round 2: images are only pushed to GHCR on push@main or
+      # workflow_dispatch (see docker-build job-level `if:`). On PR builds
+      # there is no image to pull, so skip the image scan — the filesystem
+      # scan above still catches vulnerable deps in the PR diff.
       - name: Run Trivy image scan
+        if: github.event_name != 'pull_request'
         uses: aquasecurity/trivy-action@master
         with:
           image-ref: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}/server:${{ github.sha }}
@@ -604,6 +609,7 @@ jobs:
           path: |
             trivy-fs-results.txt
             trivy-image-results.txt
+          if-no-files-found: ignore
 
   release:
     name: Create Release

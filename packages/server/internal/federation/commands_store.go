@@ -91,7 +91,8 @@ func (DBCommandStore) PickReceived(ctx context.Context, limit int) ([]ReceivedCo
 // PickInFlight returns commands awaiting agent result.
 func (DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error) {
 	rows, err := db.DB.Query(`
-		SELECT correlation_id, target_endpoint_id, command_type, command_params, delivered_to_endpoint_at
+		SELECT correlation_id, target_endpoint_id, command_type, command_params,
+		       delivered_to_endpoint_at, COALESCE(agent_cmd_id, '')
 		FROM commands
 		WHERE state = 'delivered_to_endpoint'
 		ORDER BY delivered_to_endpoint_at ASC
@@ -105,7 +106,7 @@ func (DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCo
 		var cmd InFlightCommand
 		var params string
 		var dteAt sql.NullInt64
-		if err := rows.Scan(&cmd.CorrelationID, &cmd.TargetEndpointID, &cmd.CommandType, &params, &dteAt); err != nil {
+		if err := rows.Scan(&cmd.CorrelationID, &cmd.TargetEndpointID, &cmd.CommandType, &params, &dteAt, &cmd.AgentCmdID); err != nil {
 			return nil, fmt.Errorf("commands: pick in-flight scan: %w", err)
 		}
 		cmd.CommandParams = json.RawMessage(params)
@@ -132,10 +133,11 @@ func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string
 	return osClass.String, hostname, true, nil
 }
 
-// QueueAgentCommand inserts a device_commands row in 'pending' status. The
-// agent's GET /agent/:hostname/commands handler picks it up on its next
-// poll. tenantID is read from the device row in the same INSERT (subquery)
-// so the dispatcher does not have to thread tenant context through.
+// QueueAgentCommand inserts a device_commands row in 'pending' status AND
+// stores its id on the federation commands row's agent_cmd_id column —
+// atomically in one tx (codex review of PR #26 round 2 #2). The agent's
+// GET /agent/:hostname/commands handler picks the row up on its next
+// poll.
 //
 // Payload shape (codex review of PR #26 round 1 #3): the agent decodes
 // device_commands.payload as the full CommandRequest envelope (id, type,
@@ -143,7 +145,7 @@ func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string
 // command path already marshals the full envelope; F4b matches that wire
 // shape so real agents accept the command instead of rejecting it as
 // unsupported and timing out as agent_unreachable.
-func (DBCommandStore) QueueAgentCommand(ctx context.Context, deviceID, cmdType, cmdBody string) (string, error) {
+func (DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, deviceID, cmdType, cmdBody string) (string, error) {
 	if cmdBody == "" {
 		return "", fmt.Errorf("commands: queue agent command: empty body (unsupported os_class?)")
 	}
@@ -159,14 +161,27 @@ func (DBCommandStore) QueueAgentCommand(ctx context.Context, deviceID, cmdType, 
 	if err != nil {
 		return "", fmt.Errorf("commands: queue agent command: marshal payload: %w", err)
 	}
-	_, err = db.DB.Exec(`
+	tx, err := db.DB.Begin()
+	if err != nil {
+		return "", fmt.Errorf("commands: queue agent command: begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(db.DB.Q(`
 		INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
 		SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
-		FROM devices d WHERE d.id = ?`,
+		FROM devices d WHERE d.id = ?`),
 		cmdID, deviceID, cmdType, string(payload), now, deviceID,
-	)
-	if err != nil {
-		return "", fmt.Errorf("commands: queue agent command: %w", err)
+	); err != nil {
+		return "", fmt.Errorf("commands: queue agent command: insert device_commands: %w", err)
+	}
+	if _, err := tx.Exec(db.DB.Q(`
+		UPDATE commands SET agent_cmd_id = ? WHERE correlation_id = ?`),
+		cmdID, correlationID,
+	); err != nil {
+		return "", fmt.Errorf("commands: queue agent command: store agent_cmd_id: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commands: queue agent command: commit: %w", err)
 	}
 	return cmdID, nil
 }

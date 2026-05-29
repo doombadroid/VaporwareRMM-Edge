@@ -74,6 +74,7 @@ func (r *Runtime) runDispatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		case <-r.dispatchSignal:
 		}
 		r.dispatchTick(ctx)
 	}
@@ -83,25 +84,42 @@ func (r *Runtime) runDispatcher(ctx context.Context) {
 // delivered_to_endpoint state by a prior process. Without this they would
 // sit forever after a crash; the timeout would never fire because nothing
 // reads the row.
+//
+// Drain in a loop until PickInFlight returns empty (codex review of PR #26
+// round 2 #4) — a busy Edge can have far more than DispatchPickLimit rows
+// in delivered_to_endpoint at crash time, and a single batch would leave
+// row 51+ stuck forever.
+//
+// Each row gets MarkResult(failed, agent_unreachable) AND
+// CancelAgentCommand on its persisted agent_cmd_id (codex round 2 #2 — the
+// agent_cmd_id is now stored on the commands row so the dispatcher can
+// clear the pending device_commands row even after a crash).
 func (r *Runtime) resumeInFlight(ctx context.Context) {
 	if r.commandStore == nil {
 		return
 	}
-	inFlight, err := r.commandStore.PickInFlight(ctx, DispatchPickLimit)
-	if err != nil {
-		slog.Error("dispatcher: resume in-flight pick failed", "error", err)
-		return
-	}
-	for _, cmd := range inFlight {
-		// On restart we don't know the original agent_cmd_id — the
-		// device_commands row is keyed by an opaque uuid that the
-		// dispatcher allocated and didn't persist. Mark these
-		// failed(agent_unreachable) immediately so the operator sees a
-		// terminal state; in practice this is rare (Edge crash during
-		// dispatch), and the alternative (orphan in-flight rows) is
-		// worse than a false-positive timeout.
-		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable,
-			"dispatcher restart: in-flight command's agent handle was lost")
+	for {
+		inFlight, err := r.commandStore.PickInFlight(ctx, DispatchPickLimit)
+		if err != nil {
+			slog.Error("dispatcher: resume in-flight pick failed", "error", err)
+			return
+		}
+		if len(inFlight) == 0 {
+			return
+		}
+		for _, cmd := range inFlight {
+			if cmd.AgentCmdID != "" {
+				if cerr := r.commandStore.CancelAgentCommand(ctx, cmd.AgentCmdID, "dispatcher restart"); cerr != nil {
+					slog.Warn("dispatcher: cancel orphan agent command",
+						"error", cerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", cmd.AgentCmdID)
+				}
+			}
+			r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable,
+				"dispatcher restart: in-flight command lost its agent handle")
+		}
+		if len(inFlight) < DispatchPickLimit {
+			return
+		}
 	}
 }
 
@@ -128,6 +146,20 @@ func (r *Runtime) dispatchTick(ctx context.Context) {
 	// dispatch. The poll loop continues regardless; this just defers
 	// per-row dispatch.
 	if !r.CancelSignalComplete() {
+		return
+	}
+	// Gate on poll recency (codex review of PR #26 round 2 #3). A "sticky"
+	// cancelSignalComplete=true from an old poll lets dispatch ticks fire
+	// indefinitely against stale state. If the operator cancels a command
+	// at Vantage between polls, the next dispatch tick would still
+	// dispatch — its CancelSignalComplete=true is from BEFORE the cancel.
+	// Require that the last poll succeeded within poll-interval + grace
+	// before dispatching: a poll older than this is by definition a stale
+	// view of Vantage's state. The pollOnce signal-driven path (see
+	// dispatchSignal) is the primary trigger; this gate is the safety net
+	// for the timer-fallback path.
+	dispatchGracePeriod := r.interval + 5*time.Second
+	if last := r.LastPollSucceededAt(); last.IsZero() || time.Since(last) > dispatchGracePeriod {
 		return
 	}
 	received, err := r.commandStore.PickReceived(ctx, DispatchPickLimit)
@@ -183,7 +215,7 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 		// cancelled) between pick and CAS — no agent-visible work yet.
 		return
 	}
-	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.TargetEndpointID, cmdType, cmdBody)
+	agentCmdID, qerr := r.commandStore.QueueAgentCommand(ctx, cmd.CorrelationID, cmd.TargetEndpointID, cmdType, cmdBody)
 	if qerr != nil {
 		slog.Error("dispatcher: queue agent command failed", "error", qerr, "correlation_id", cmd.CorrelationID)
 		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, qerr.Error())
@@ -290,10 +322,13 @@ func auditCommandTransition(action, correlationID, details string) {
 }
 
 // emitLifecycleEvent pushes a single command lifecycle event to Vantage
-// out-of-band and records last_emitted_state=newState on a successful 200.
-// On failure the row stays where last_emitted_state was — the dispatcher's
-// reEmitStale tick picks it up and retries until Vantage accepts the
-// event (codex review of PR #26 round 1 #4).
+// out-of-band and records last_emitted_state=newState ONLY if Vantage's
+// EventsResponse confirms the event was accepted (codex review of PR #26
+// round 2 #1). A 200 response with the event in the Rejected list (e.g.
+// Vantage's state-machine CAS won't accept the transition) would
+// otherwise look like success and the row would never retry; the
+// dispatcher's reEmitStale tick picks it up on every tick until the
+// underlying issue clears.
 //
 // newState is the state the event represents (e.g. 'delivered_to_endpoint'
 // for command.delivered_to_endpoint, 'succeeded' for command.result.status=
@@ -315,9 +350,26 @@ func (r *Runtime) emitLifecycleEvent(ctx context.Context, eventType, correlation
 		OccurredAt:    time.Now().Unix(),
 		Payload:       raw,
 	}
-	if err := r.SendEvent(ctx, evt); err != nil {
+	resp, err := r.client.PushEvents(ctx, []Event{evt})
+	if err != nil {
 		slog.Warn("dispatcher: send lifecycle event failed; will retry on next dispatcher tick",
 			"error", err, "type", eventType, "correlation_id", correlationID)
+		return
+	}
+	// Inspect rejected list — a 200 response can still reject individual
+	// events (Vantage's state-machine CAS may not accept the transition
+	// yet, or the event was malformed). Only record emitted state if our
+	// event was actually accepted.
+	for _, rj := range resp.Rejected {
+		if rj.CorrelationID == correlationID {
+			slog.Warn("dispatcher: vantage rejected lifecycle event; will retry on next dispatcher tick",
+				"reason", rj.Reason, "type", eventType, "correlation_id", correlationID)
+			return
+		}
+	}
+	if resp.Accepted < 1 {
+		slog.Warn("dispatcher: vantage returned 200 with accepted=0; treating as not delivered",
+			"type", eventType, "correlation_id", correlationID)
 		return
 	}
 	if newState != "" && r.commandStore != nil {

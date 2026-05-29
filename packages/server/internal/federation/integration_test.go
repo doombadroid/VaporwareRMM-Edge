@@ -132,6 +132,7 @@ func (m *mockVantage) poll(w http.ResponseWriter, r *http.Request) {
 		"vantage_version":           "0.1.0",
 		"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
 		"commands":                  []any{},
+		"cancel_signal_complete":    true,
 		"next_poll_after_seconds":   0, // → runtime uses its (short) base interval
 		"min_required_edge_version": "0.1.0",
 	}

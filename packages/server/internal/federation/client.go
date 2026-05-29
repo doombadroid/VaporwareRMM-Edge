@@ -119,23 +119,22 @@ var AllowedCommandTypes = map[string]bool{
 //
 // F4b additions:
 //   - Commands: parsed []Command; each entry's correlation_id,
-//     target_endpoint_id, and command_type are validated as
-//     ErrProtocolViolation if empty / unknown.
+//     target_endpoint_id, command_type, and command_params are
+//     validated as ErrProtocolViolation if empty / unknown.
 //   - CancelledCorrelationIDs: F4b cancel-signal restoration. Edge drops
 //     local 'received' rows whose correlation_id appears here BEFORE
 //     dispatch (Decision 6).
-//   - CancelSignalComplete: true iff cancelled_correlation_ids is
-//     authoritative. false means Vantage's cancel signal was degraded
-//     (DB read failure or truncated batch); the Edge MUST NOT dispatch
-//     any local pending commands this cycle until it sees a complete
-//     signal (codex review of VaporwareRMM-Vantage#3 round 4 #3 +
-//     round 5 #1).
+//   - CancelSignalComplete: *bool so a missing field decodes to nil
+//     (codex review of PR #26 round 2 #5). nil = protocol violation —
+//     a stale or version-skewed Vantage might omit the flag and the
+//     Edge would otherwise mis-interpret missing-as-false vs missing-
+//     as-true; Poll() rejects nil explicitly.
 type PollResponse struct {
 	VantageVersion          string    `json:"vantage_version"`
 	AuditChainHead          ChainHead `json:"audit_chain_head"`
 	Commands                []Command `json:"commands"`
 	CancelledCorrelationIDs []string  `json:"cancelled_correlation_ids"`
-	CancelSignalComplete    bool      `json:"cancel_signal_complete"`
+	CancelSignalComplete    *bool     `json:"cancel_signal_complete"`
 	NewEdgeToken            string    `json:"new_edge_token"`
 	NewTokenExpiresAt       int64     `json:"new_token_expires_at"`
 	NextPollAfterSeconds    int       `json:"next_poll_after_seconds"`
@@ -288,12 +287,19 @@ type CommandStore interface {
 	// 'received' forever.
 	LookupDevice(ctx context.Context, deviceID string) (osClass, hostname string, exists bool, err error)
 
-	// QueueAgentCommand inserts a row into device_commands so the next
-	// agent poll for deviceID picks it up. Returns the device_commands.id
-	// that the dispatcher uses with WaitAgentCommand. The agent-side
-	// transport is the existing pre-federation device_commands table; F4b
-	// does NOT introduce a new agent RPC.
-	QueueAgentCommand(ctx context.Context, deviceID, cmdType, cmdBody string) (agentCmdID string, err error)
+	// QueueAgentCommand atomically (a) inserts a row into device_commands
+	// so the next agent poll for deviceID picks it up AND (b) stores the
+	// device_commands.id on the federation command row's agent_cmd_id
+	// column. Persisting the handle keys the orphan recovery in
+	// resumeInFlight (codex review of PR #26 round 2 #2): without it a
+	// process crash between INSERT and the agent's terminal result would
+	// leave the pending device_commands row in place and the agent on its
+	// next poll would still run the restart even though the federation
+	// command was marked failed(agent_unreachable).
+	//
+	// The agent-side transport is the existing pre-federation
+	// device_commands table; F4b does NOT introduce a new agent RPC.
+	QueueAgentCommand(ctx context.Context, correlationID, deviceID, cmdType, cmdBody string) (agentCmdID string, err error)
 
 	// WaitAgentCommand polls device_commands by agentCmdID until status is
 	// 'completed' or 'failed', or the deadline elapses. Returns the agent's
@@ -360,13 +366,16 @@ type ReceivedCommand struct {
 // InFlightCommand is the dispatcher's view of a state='delivered_to_endpoint'
 // row whose agent result is still being awaited. The dispatcher uses
 // DeliveredToEndpointAt to enforce the dispatch-to-result timeout across
-// process restarts.
+// process restarts. AgentCmdID is the persisted device_commands handle —
+// resumeInFlight cancels it before terminal-failing the row (codex review
+// of PR #26 round 2 #2).
 type InFlightCommand struct {
 	CorrelationID         string
 	TargetEndpointID      string
 	CommandType           string
 	CommandParams         json.RawMessage
 	DeliveredToEndpointAt int64
+	AgentCmdID            string
 }
 
 // StaleEmission is one row whose local state has advanced past
@@ -629,11 +638,12 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 			return PollResponse{}, fmt.Errorf("%w: new_edge_token provided but new_token_expires_at (%d) is not in the future", ErrProtocolViolation, resp.NewTokenExpiresAt)
 		}
 		// F4b validation: each Command must carry non-empty correlation_id,
-		// non-empty target_endpoint_id, and a recognised command_type. A
-		// malformed entry is a protocol violation — wrap ErrProtocolViolation
-		// so the runtime drops the entire response (round 1's commands+
-		// cancelled coupling at Vantage means a bad shape here is one Edge
-		// not knowing the contract, not partial valid data).
+		// non-empty target_endpoint_id, a recognised command_type, and a
+		// non-empty command_params payload (codex review of PR #26 round 2
+		// #6 — an absent params field stays as nil json.RawMessage and the
+		// Postgres JSONB NOT NULL insert would fail PersistReceived for the
+		// whole batch without acking, redelivering the malformed batch
+		// forever).
 		for i, cmd := range resp.Commands {
 			if cmd.CorrelationID == "" {
 				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] missing correlation_id", ErrProtocolViolation, i)
@@ -644,6 +654,9 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 			if !AllowedCommandTypes[cmd.CommandType] {
 				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] unknown command_type %q (correlation_id=%s)", ErrProtocolViolation, i, cmd.CommandType, cmd.CorrelationID)
 			}
+			if len(cmd.CommandParams) == 0 {
+				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] missing command_params (correlation_id=%s)", ErrProtocolViolation, i, cmd.CorrelationID)
+			}
 		}
 		// F4b validation: cancelled_correlation_ids entries must be non-empty.
 		// An empty string here would silently no-op at Edge while masking a
@@ -652,6 +665,14 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 			if cid == "" {
 				return PollResponse{}, fmt.Errorf("%w: poll response cancelled_correlation_ids[%d] is empty", ErrProtocolViolation, i)
 			}
+		}
+		// cancel_signal_complete MUST be present (codex round 2 #5). A
+		// missing field decodes to nil; the runtime cannot distinguish
+		// "Vantage doesn't know about cancel signals" from "Vantage said
+		// degraded". Reject as protocol violation; Vantage version skew is
+		// the operator's problem to resolve.
+		if resp.CancelSignalComplete == nil {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing cancel_signal_complete", ErrProtocolViolation)
 		}
 		// Atomic-persist contract (F2): the old token is dead the
 		// instant Vantage issued the new one. Persist before returning

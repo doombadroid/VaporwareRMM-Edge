@@ -66,7 +66,7 @@ func (m *memCommandStore) PickInFlight(_ context.Context, _ int) ([]InFlightComm
 func (m *memCommandStore) LookupDevice(_ context.Context, _ string) (string, string, bool, error) {
 	return "", "", false, nil
 }
-func (m *memCommandStore) QueueAgentCommand(_ context.Context, _, _, _ string) (string, error) {
+func (m *memCommandStore) QueueAgentCommand(_ context.Context, _, _, _, _ string) (string, error) {
 	return "", nil
 }
 func (m *memCommandStore) WaitAgentCommand(_ context.Context, _ string, _ time.Time) (string, string, error) {
@@ -119,6 +119,7 @@ type memCmd struct {
 	receivedAt            int64
 	deliveredToEndpointAt int64
 	lastEmittedState      string
+	agentCmdID            string
 }
 
 type memAgentCmd struct {
@@ -230,7 +231,7 @@ func (s *dispatchableCommandStore) LookupDevice(_ context.Context, deviceID stri
 	return d.osClass, d.hostname, true, nil
 }
 
-func (s *dispatchableCommandStore) QueueAgentCommand(_ context.Context, deviceID, cmdType, body string) (string, error) {
+func (s *dispatchableCommandStore) QueueAgentCommand(_ context.Context, correlationID, deviceID, cmdType, body string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.queueErr != nil {
@@ -238,6 +239,9 @@ func (s *dispatchableCommandStore) QueueAgentCommand(_ context.Context, deviceID
 	}
 	id := "agentcmd-" + deviceID + "-" + cmdType
 	s.agentCmds[id] = &memAgentCmd{deviceID: deviceID, cmdType: cmdType, body: body, status: "pending"}
+	if c, ok := s.cmds[correlationID]; ok {
+		c.agentCmdID = id
+	}
 	return id, nil
 }
 
@@ -708,6 +712,7 @@ func okPollHandler(counter *int64) http.HandlerFunc {
 			"vantage_version":           "0.1.0",
 			"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
 			"commands":                  []any{},
+			"cancel_signal_complete":    true,
 			"new_edge_token":            nil,
 			"next_poll_after_seconds":   0, // exercise the "fall back to base interval" path
 			"min_required_edge_version": "0.1.0",
@@ -861,6 +866,7 @@ func TestRuntime_HonorsRetryAfter(t *testing.T) {
 			"vantage_version":           "0.1.0",
 			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
 			"commands":                  []any{},
+			"cancel_signal_complete":    true,
 			"new_edge_token":            nil,
 			"next_poll_after_seconds":   0,
 			"min_required_edge_version": "0.1.0",
@@ -894,6 +900,7 @@ func TestRuntime_TokenPersistError_StopsPolling(t *testing.T) {
 			"vantage_version":           "0.1.0",
 			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
 			"commands":                  []any{},
+			"cancel_signal_complete":    true,
 			"new_edge_token":            "vet_rotated",
 			"new_token_expires_at":      time.Now().Add(30 * 24 * time.Hour).Unix(),
 			"next_poll_after_seconds":   0,
@@ -926,6 +933,7 @@ func TestStartRuntime_PublishesAfterStartAndStopClears(t *testing.T) {
 			"vantage_version":           "0.1.0",
 			"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
 			"commands":                  []any{},
+			"cancel_signal_complete":    true,
 			"new_edge_token":            nil,
 			"next_poll_after_seconds":   0,
 			"min_required_edge_version": "0.1.0",
