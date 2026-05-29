@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"sync"
@@ -179,26 +178,18 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	r.recordSuccess()
 
 	// Vantage's chain head is already recorded by Client.Poll. Commands
-	// are an F4 concern; for F3 we log and discard so the wire shape is
-	// exercised without delivering anything to endpoints.
-	if cmds := commandCount(resp.Commands); cmds > 0 {
-		slog.Info("federation poll: received commands (delivery lands in F4)", "count", cmds)
+	// + cancellation signal are persisted, ack'd, and dispatched in
+	// commit 3 (persist-then-ack) and commit 4 (dispatch). For commit 2
+	// the wire is parsed and the runtime just logs the cardinality so
+	// the contract change is exercised in CI.
+	if len(resp.Commands) > 0 || len(resp.CancelledCorrelationIDs) > 0 {
+		slog.Info("federation poll: received commands and/or cancel signal",
+			"commands", len(resp.Commands),
+			"cancelled", len(resp.CancelledCorrelationIDs),
+			"cancel_signal_complete", resp.CancelSignalComplete)
 	}
 
 	return time.Duration(resp.NextPollAfterSeconds) * time.Second
-}
-
-// commandCount returns the number of commands in a poll response's
-// commands array, tolerating null/empty/malformed input.
-func commandCount(raw json.RawMessage) int {
-	if len(raw) == 0 {
-		return 0
-	}
-	var cmds []json.RawMessage
-	if err := json.Unmarshal(raw, &cmds); err != nil {
-		return 0
-	}
-	return len(cmds)
 }
 
 // SendEvent pushes a single event to Vantage out-of-band. F4 uses this to

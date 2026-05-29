@@ -268,6 +268,18 @@ func TestClient_AllRequiredResponseFieldsValidated(t *testing.T) {
 			return err
 		}
 	}
+	validCmd := func(overrides map[string]any) map[string]any {
+		c := map[string]any{
+			"correlation_id":     "cid-1",
+			"target_endpoint_id": "host-a",
+			"command_type":       "restart_service",
+			"command_params":     map[string]string{"service_name": "nginx"},
+		}
+		for k, v := range overrides {
+			c[k] = v
+		}
+		return c
+	}
 	cases := []struct {
 		name     string
 		endpoint string
@@ -281,6 +293,14 @@ func TestClient_AllRequiredResponseFieldsValidated(t *testing.T) {
 		{"poll_vantage_version_empty", "poll", map[string]any{"vantage_version": "", "audit_chain_head": validChain(), "commands": []any{}}},
 		{"poll_rotation_no_expiry", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{}, "new_edge_token": "vet_new", "new_token_expires_at": 0}},
 		{"poll_rotation_past_expiry", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{}, "new_edge_token": "vet_new", "new_token_expires_at": past}},
+		// F4b command-field validation (Decision 4 idempotency + Decision 3
+		// command-type allowlist). Adding a required field on Command forces
+		// a new row here.
+		{"poll_command_empty_correlation_id", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{validCmd(map[string]any{"correlation_id": ""})}}},
+		{"poll_command_empty_target_endpoint_id", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{validCmd(map[string]any{"target_endpoint_id": ""})}}},
+		{"poll_command_unknown_command_type", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{validCmd(map[string]any{"command_type": "wipe_disk"})}}},
+		{"poll_command_empty_command_type", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{validCmd(map[string]any{"command_type": ""})}}},
+		{"poll_cancelled_correlation_id_empty", "poll", map[string]any{"vantage_version": "0.1.0", "audit_chain_head": validChain(), "commands": []any{}, "cancelled_correlation_ids": []any{""}}},
 		{"events_accepted_negative", "events", map[string]any{"accepted": -1, "rejected": []any{}}},
 		{"events_rejected_missing_reason", "events", map[string]any{"accepted": 0, "rejected": []any{map[string]any{"correlation_id": "c", "reason": ""}}}},
 	}
@@ -496,6 +516,119 @@ func TestPushEvents_BatchTooLarge_ServerRejects(t *testing.T) {
 	_, err := c.PushEvents(context.Background(), big)
 	if err == nil || !strings.Contains(err.Error(), "400") {
 		t.Fatalf("want surfaced 400 error, got %v", err)
+	}
+}
+
+// ---- F4b AckCommands ----
+
+func TestAckCommands_HappyPath(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	var gotPath, gotMethod string
+	var gotReq AckCommandsRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		writeJSON(w, http.StatusOK, map[string]any{"acked": 2})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{}, &memCheckpoint{})
+
+	resp, err := c.AckCommands(context.Background(), []string{"cid-1", "cid-2"})
+	if err != nil {
+		t.Fatalf("AckCommands: %v", err)
+	}
+	if gotPath != "/api/edge/commands/ack" || gotMethod != http.MethodPost {
+		t.Errorf("path/method = %s %s", gotMethod, gotPath)
+	}
+	if len(gotReq.AckedCorrelationIDs) != 2 || gotReq.AckedCorrelationIDs[0] != "cid-1" {
+		t.Errorf("req body not transmitted: %+v", gotReq)
+	}
+	if resp.Acked != 2 {
+		t.Errorf("acked = %d, want 2", resp.Acked)
+	}
+}
+
+// TestAckCommands_NegativeCount_Protocol: defends against a Vantage bug
+// returning a nonsense acked count; the Edge surfaces it as
+// ErrProtocolViolation so the runtime treats the response as unreliable.
+func TestAckCommands_NegativeCount_Protocol(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"acked": -1})
+	}, ts, &memChainHead{}, &memCheckpoint{})
+	_, err := c.AckCommands(context.Background(), []string{"cid-1"})
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+}
+
+// ---- F4b SyncTags ----
+
+func TestSyncTags_HappyPath(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	var gotPath, gotMethod string
+	var gotReq SyncTagsRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		gotPath, gotMethod = r.URL.Path, r.Method
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		writeJSON(w, http.StatusOK, map[string]any{"synced_tags": 2, "synced_memberships": 5})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{}, &memCheckpoint{})
+
+	resp, err := c.SyncTags(context.Background(), []TagSync{
+		{Name: "linux-prod", EndpointIDs: []string{"h1", "h2"}},
+		{Name: "web-tier", EndpointIDs: []string{"h2", "h3", "h4"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncTags: %v", err)
+	}
+	if gotPath != "/api/edge/tags/sync" || gotMethod != http.MethodPost {
+		t.Errorf("path/method = %s %s", gotMethod, gotPath)
+	}
+	if len(gotReq.Tags) != 2 || gotReq.Tags[0].Name != "linux-prod" {
+		t.Errorf("req body not transmitted: %+v", gotReq)
+	}
+	if resp.SyncedTags != 2 || resp.SyncedMemberships != 5 {
+		t.Errorf("response = %+v", resp)
+	}
+}
+
+// TestSyncTags_NegativeCount_Protocol: defends against nonsense counts in
+// Vantage's response, same as AckCommands.
+func TestSyncTags_NegativeCount_Protocol(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(time.Hour)}
+	c, _ := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"synced_tags": -1, "synced_memberships": 0})
+	}, ts, &memChainHead{}, &memCheckpoint{})
+	_, err := c.SyncTags(context.Background(), []TagSync{{Name: "x", EndpointIDs: []string{"h1"}}})
+	if !errors.Is(err, ErrProtocolViolation) {
+		t.Fatalf("want ErrProtocolViolation, got %v", err)
+	}
+}
+
+// TestPoll_SupportsCancelSignal_Set: F4b Edge advertises cancel-signal
+// support unconditionally so Vantage allows the wider Decision 6 cancel
+// window (VaporwareRMM-Vantage#3).
+func TestPoll_SupportsCancelSignal_Set(t *testing.T) {
+	ts := &memTokenStore{token: "vet_live", expiresAt: time.Now().Add(20 * 24 * time.Hour)}
+	var gotReq PollRequest
+	h := func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"vantage_version":           "0.1.0",
+			"audit_chain_head":          map[string]any{"seq": 1, "signature": "s"},
+			"commands":                  []any{},
+			"cancelled_correlation_ids": []any{},
+			"cancel_signal_complete":    true,
+			"next_poll_after_seconds":   15,
+		})
+	}
+	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "edgesig"}, &memCheckpoint{})
+
+	if _, err := c.Poll(context.Background()); err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if !gotReq.SupportsCancelSignal {
+		t.Error("F4b Edge must advertise supports_cancel_signal=true on every poll")
 	}
 }
 
