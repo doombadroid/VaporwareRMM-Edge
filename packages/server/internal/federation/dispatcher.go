@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+
+	"vaporrmm/server/internal/events"
 )
 
 // DispatchTickInterval is how often the dispatcher polls the commands table
@@ -158,6 +160,10 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 		// Concurrent dispatcher worker won — already handled.
 		return
 	}
+	// Signed audit chain entry for the dispatched transition (Decision 8 —
+	// Edge signs results into its own audit chain, cross-attested to
+	// Vantage via the chain head in subsequent poll requests).
+	auditCommandTransition("command.dispatched", cmd.CorrelationID, fmt.Sprintf("dispatched to endpoint %s as agent_cmd=%s", cmd.TargetEndpointID, agentCmdID))
 	// Push command.delivered_to_endpoint so Vantage's view advances.
 	r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, cmd.CorrelationID, nil)
 
@@ -190,6 +196,8 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 		return
 	}
 	if transitioned2 {
+		// Signed audit chain entry for the terminal transition.
+		auditCommandTransition("command.terminal", cmd.CorrelationID, fmt.Sprintf("status=%s message=%s", resultStatus, truncate(resultMessage, 200)))
 		r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, map[string]any{
 			"status":  resultStatus,
 			"message": resultMessage,
@@ -211,11 +219,37 @@ func (r *Runtime) markFailureAndEmit(ctx context.Context, correlationID, reason,
 		return
 	}
 	if transitioned {
+		// Signed audit chain entry for the dispatcher-side failure.
+		auditCommandTransition("command.terminal", correlationID, fmt.Sprintf("status=failed message=%s", truncate(msg, 200)))
 		r.emitLifecycleEvent(ctx, EventCommandResult, correlationID, map[string]any{
 			"status":  CommandResultFailed,
 			"message": msg,
 		})
 	}
+}
+
+// auditCommandTransition writes a signed audit log entry to the Edge's
+// audit chain for a single command lifecycle event (Decision 8 — Edge
+// signs results into its own audit chain). The audit row carries the
+// transition action + correlation_id; the chain head flows to Vantage via
+// the next poll request's audit_chain_head, providing cross-attestation
+// without the Edge having to surface per-command audit content to Vantage
+// (which would violate Q4's coordination-plane boundary).
+//
+// system actor + default tenant — F4b's dispatcher runs as a system
+// component, not on behalf of a specific operator (the operator's intent
+// was already audited at Vantage's command.enqueue). tenant_id is the
+// Edge-default tenant because the commands table does not carry tenant_id
+// in F4b (the dispatcher path looks up device tenant on each call; for
+// audit forensics 'default' is sufficient on a single-tenant Edge).
+//
+// AuditLogTenantSync logs but does not return errors — see the comment on
+// the events package. F4b's dispatch path therefore proceeds even if the
+// audit write fails; an audit gap is logged loudly via slog and the chain
+// recovers on the next signed entry (audit rows are not strictly per-
+// command; they cluster the entire chain).
+func auditCommandTransition(action, correlationID, details string) {
+	events.AuditLogTenantSync("default", "system", action, "command", correlationID, details, "")
 }
 
 // emitLifecycleEvent pushes a single command lifecycle event to Vantage

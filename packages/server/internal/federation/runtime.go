@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"vaporrmm/server/internal/events"
 )
 
 // DefaultPollInterval is the federation poll cadence (#22 Q1) when the
@@ -205,6 +207,13 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 		if perr != nil {
 			slog.Error("federation poll: persist received commands", "error", perr, "count", len(resp.Commands))
 		} else {
+			// Signed audit chain entry per newly-persisted command
+			// (Decision 8 — Edge signs every lifecycle transition into
+			// its own audit chain; the chain head cross-attests to
+			// Vantage on the next poll request).
+			for _, cid := range newIDs {
+				events.AuditLogTenantSync("default", "system", "command.received", "command", cid, "received via federation poll", "")
+			}
 			// Ack EVERY correlation_id in this batch, not just newly-
 			// persisted ones — Vantage's ack endpoint is idempotent and
 			// will benignly no-op re-acks. Acking re-delivered commands
