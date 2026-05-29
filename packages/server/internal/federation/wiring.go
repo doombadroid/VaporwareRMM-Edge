@@ -104,8 +104,10 @@ var (
 // startRuntime installs and starts a runtime as the process singleton,
 // replacing (and stopping) any existing one. Used by MaybeStart at boot
 // and by Bootstrap after a successful pair.
-func startRuntime(client *Client, interval time.Duration) *Runtime {
+func startRuntime(client *Client, interval time.Duration, tenantID string) *Runtime {
 	rt := NewRuntime(client, interval)
+	rt.SetTenantID(tenantID)
+	rt.SetCommandStore(NewDBCommandStore(tenantID))
 	fedMu.Lock()
 	defer fedMu.Unlock()
 	// Hold fedMu across the whole sequence and publish fedRuntime only AFTER
@@ -144,8 +146,19 @@ func MaybeStart(edgeVersion string) {
 		return
 	}
 	client := NewProductionClient(cfg.VantageURL, edgeVersion, ts)
-	startRuntime(client, 0)
-	slog.Info("federation: paired; poll loop started", "vantage_url", cfg.VantageURL)
+	// cfg.TenantID is the paired tenant. F4b scopes federated command
+	// dispatch + tag sync to this tenant (codex review of PR #26 round 4
+	// #3); a missing/empty tenant_id from a legacy config implies the
+	// pre-multi-tenant default tenant. Operators with a multi-tenant Edge
+	// MUST re-pair on F4b so the config has a real tenant_id; the system
+	// logs a warning so this is visible.
+	tenantID := cfg.TenantID
+	if tenantID == "" {
+		slog.Warn("federation: paired config has no tenant_id; falling back to 'default' (re-pair to scope cross-tenant dispatch)")
+		tenantID = "default"
+	}
+	startRuntime(client, 0, tenantID)
+	slog.Info("federation: paired; poll loop started", "vantage_url", cfg.VantageURL, "tenant_id", tenantID)
 }
 
 // Stop halts the process-wide federation runtime (called on shutdown).

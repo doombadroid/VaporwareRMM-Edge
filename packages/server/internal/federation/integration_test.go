@@ -21,6 +21,10 @@ import (
 // head + checkpoint wiring runs for real. Mirrors events.setupTestDB.
 func setupIntegrationDB(t *testing.T) {
 	t.Helper()
+	// Stash the TestMain-shared db.DB so we can restore it on cleanup.
+	// Re-running db.Init() in cleanup created subtly-different SQLite
+	// memory instances; preserving the original pointer is simpler.
+	oldDB := db.DB
 	if os.Getenv("DATABASE_URL") == "" {
 		os.Setenv("DATABASE_PATH", filepath.Join(t.TempDir(), "fed_integration.db"))
 	}
@@ -34,6 +38,7 @@ func setupIntegrationDB(t *testing.T) {
 		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
 			db.DB.Close()
 		}
+		db.DB = oldDB
 	})
 }
 
@@ -127,6 +132,7 @@ func (m *mockVantage) poll(w http.ResponseWriter, r *http.Request) {
 		"vantage_version":           "0.1.0",
 		"audit_chain_head":          map[string]any{"seq": 678, "signature": "vansig"},
 		"commands":                  []any{},
+		"cancel_signal_complete":    true,
 		"next_poll_after_seconds":   0, // → runtime uses its (short) base interval
 		"min_required_edge_version": "0.1.0",
 	}
@@ -191,7 +197,7 @@ func TestFederation_F3_FullFlow(t *testing.T) {
 		auditPaired: func(edgeID, vantageURL string) {
 			events.AuditLogTenantSync("default", "system", "federation.paired", "federation", edgeID, "paired with "+vantageURL, "")
 		},
-		startLoop: func(c *Client, _ time.Duration) {
+		startLoop: func(c *Client, _ time.Duration, _ string) {
 			rt = NewRuntime(c, 20*time.Millisecond) // fast for test; ignore registered interval
 			rt.Start(context.Background())
 		},

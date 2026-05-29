@@ -77,9 +77,38 @@ type RegisterResponse struct {
 }
 
 // PollRequest is the POST /api/edge/poll body.
+//
+// SupportsCancelSignal is the F4b capability advertisement
+// (VaporwareRMM-Vantage#3): set to true on every poll so Vantage allows
+// the wider Decision 6 cancel window (delivered_to_edge → cancelled).
+// A non-F4b Edge would decode to false at Vantage and stay on
+// queued-only cancellation. This Edge IS F4b, so the client sets it
+// unconditionally.
 type PollRequest struct {
-	EdgeVersion    string    `json:"edge_version"`
-	AuditChainHead ChainHead `json:"audit_chain_head"`
+	EdgeVersion          string    `json:"edge_version"`
+	AuditChainHead       ChainHead `json:"audit_chain_head"`
+	SupportsCancelSignal bool      `json:"supports_cancel_signal"`
+}
+
+// Command is one command Vantage hands the Edge in a poll response. F4b
+// adds the parsed shape; F3 left this as a raw byte slice for the dispatch
+// layer to interpret. correlation_id is the cross-side idempotency anchor
+// (Decision 4); target_endpoint_id names the device row that runs it;
+// command_type is restricted to "restart_service" in F4b (Decision 3).
+// command_params is type-checked at the dispatch layer per command_type.
+type Command struct {
+	CorrelationID    string          `json:"correlation_id"`
+	TargetEndpointID string          `json:"target_endpoint_id"`
+	CommandType      string          `json:"command_type"`
+	CommandParams    json.RawMessage `json:"command_params"`
+}
+
+// AllowedCommandTypes is the F4b command-type allowlist (Decision 3).
+// Vantage's command_queue CHECK constraint enforces the same set; the
+// client also enforces it as a protocol violation so a future expansion
+// does not silently let an unrecognised type reach the dispatch layer.
+var AllowedCommandTypes = map[string]bool{
+	"restart_service": true,
 }
 
 // PollResponse is the 200 body from /api/edge/poll.
@@ -87,15 +116,83 @@ type PollRequest struct {
 // NewEdgeToken arrives as JSON null when no rotation is due; null
 // decodes to "" in a Go string, so callers test NewEdgeToken != "".
 // NewTokenExpiresAt is omitted entirely unless rotating, decoding to 0.
+//
+// F4b additions:
+//   - Commands: parsed []Command; each entry's correlation_id,
+//     target_endpoint_id, command_type, and command_params are
+//     validated as ErrProtocolViolation if empty / unknown.
+//   - CancelledCorrelationIDs: F4b cancel-signal restoration. Edge drops
+//     local 'received' rows whose correlation_id appears here BEFORE
+//     dispatch (Decision 6).
+//   - CancelSignalComplete: *bool so a missing field decodes to nil
+//     (codex review of PR #26 round 2 #5). nil = protocol violation —
+//     a stale or version-skewed Vantage might omit the flag and the
+//     Edge would otherwise mis-interpret missing-as-false vs missing-
+//     as-true; Poll() rejects nil explicitly.
 type PollResponse struct {
-	VantageVersion         string          `json:"vantage_version"`
-	AuditChainHead         ChainHead       `json:"audit_chain_head"`
-	Commands               json.RawMessage `json:"commands"`
-	NewEdgeToken           string          `json:"new_edge_token"`
-	NewTokenExpiresAt      int64           `json:"new_token_expires_at"`
-	NextPollAfterSeconds   int             `json:"next_poll_after_seconds"`
-	MinRequiredEdgeVersion string          `json:"min_required_edge_version"`
+	VantageVersion          string    `json:"vantage_version"`
+	AuditChainHead          ChainHead `json:"audit_chain_head"`
+	Commands                []Command `json:"commands"`
+	CancelledCorrelationIDs []string  `json:"cancelled_correlation_ids"`
+	CancelSignalComplete    *bool     `json:"cancel_signal_complete"`
+	NewEdgeToken            string    `json:"new_edge_token"`
+	NewTokenExpiresAt       int64     `json:"new_token_expires_at"`
+	NextPollAfterSeconds    int       `json:"next_poll_after_seconds"`
+	MinRequiredEdgeVersion  string    `json:"min_required_edge_version"`
 }
+
+// ---- Ack + tag sync wire types ----
+
+// AckCommandsRequest is the POST /api/edge/commands/ack body. Idempotent:
+// re-acking an already-delivered command is a benign no-op at Vantage
+// (Decision 2). The Edge sends both newly-persisted and re-delivered
+// correlation_ids in every batch; Vantage de-dupes via the
+// command_queue.state predicate.
+type AckCommandsRequest struct {
+	AckedCorrelationIDs []string `json:"acked_correlation_ids"`
+}
+
+// AckCommandsResponse is the 200 body of /api/edge/commands/ack.
+type AckCommandsResponse struct {
+	Acked int `json:"acked"`
+}
+
+// TagSync is one entry in the F4b tag-sync payload (Decision 7). Vantage
+// uses Edge-mirrored tag membership to expand operator tag-targets into
+// explicit endpoint_ids at enqueue time.
+type TagSync struct {
+	Name        string   `json:"name"`
+	EndpointIDs []string `json:"endpoint_ids"`
+}
+
+// SyncTagsRequest is the POST /api/edge/tags/sync body. Wipe-and-replace
+// semantics — Vantage drops every prior membership row for this Edge and
+// installs the supplied set in one tx.
+type SyncTagsRequest struct {
+	Tags []TagSync `json:"tags"`
+}
+
+// SyncTagsResponse is the 200 body of /api/edge/tags/sync.
+type SyncTagsResponse struct {
+	SyncedTags        int `json:"synced_tags"`
+	SyncedMemberships int `json:"synced_memberships"`
+}
+
+// Command lifecycle event types (F4a allowlist + F4b additions). Edge sends
+// these via PushEvents; Vantage's /api/edge/events handler routes them into
+// the command_queue state machine.
+const (
+	EventCommandDeliveredToEndpoint = "command.delivered_to_endpoint"
+	EventCommandExecuting           = "command.executing"
+	EventCommandResult              = "command.result"
+)
+
+// Command result statuses for EventCommandResult payloads.
+const (
+	CommandResultSucceeded = "succeeded"
+	CommandResultFailed    = "failed"
+	CommandResultCancelled = "cancelled"
+)
 
 // Event is one out-of-band event pushed to /api/edge/events. Accepted
 // types (F2 allowlist): heartbeat, alert, command_result,
@@ -154,6 +251,173 @@ type CheckpointRecorder interface {
 	RecordVantageChainCheckpoint(seq int64, signature, recordedDuring string) error
 }
 
+// CommandStore abstracts the Edge-side commands table (migration 054).
+// The federation runtime uses it to persist commands received in poll
+// responses (Decision 2 persist-then-ack) and to drive subsequent
+// lifecycle transitions (dispatch, cancel signal, agent result).
+//
+// Returning the subset of correlation_ids that were NEWLY inserted lets
+// the runtime distinguish first-delivery from Vantage re-delivery. Both
+// classes still need to be acked (ack is idempotent at Vantage), but
+// only newly-persisted commands proceed to dispatch.
+type CommandStore interface {
+	// PersistReceived idempotently inserts each command in state 'received'
+	// via INSERT ... ON CONFLICT (correlation_id) DO NOTHING and returns the
+	// correlation_ids that the INSERT actually wrote (i.e., were not
+	// previously present). Order matches the input slice (filtered).
+	PersistReceived(ctx context.Context, cmds []Command) (newCorrelationIDs []string, err error)
+
+	// MarkAcked stamps acked_at on the supplied correlation_ids after a
+	// successful /api/edge/commands/ack. PickReceived gates on acked_at IS
+	// NOT NULL — an unacked row stays out of dispatch so a Vantage-side
+	// cancellation that arrives during an ack-outage cannot race a
+	// dispatcher tick (codex review of PR #26 round 4 #2).
+	MarkAcked(ctx context.Context, correlationIDs []string, ackedAt int64) error
+
+	// PickReceived returns up to limit commands currently in state 'received'
+	// that the dispatcher should hand to the agent. The rows are NOT
+	// transitioned here — MarkDeliveredToEndpoint does that under CAS. The
+	// dispatcher reads command_params + target_endpoint_id to build the
+	// agent-side payload.
+	PickReceived(ctx context.Context, limit int) ([]ReceivedCommand, error)
+
+	// PickInFlight returns commands currently in state 'delivered_to_endpoint'
+	// whose result is being awaited. delivered_to_endpoint_at is exposed so
+	// the dispatcher can apply the agent_unreachable timeout consistently
+	// across restarts.
+	PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error)
+
+	// LookupDevice returns the OS class and hostname for the device named
+	// by deviceID (target_endpoint_id at Vantage). exists=false means the
+	// device row does not exist on this Edge — the dispatcher fails the
+	// command with reason "endpoint_unknown" rather than holding it in
+	// 'received' forever.
+	LookupDevice(ctx context.Context, deviceID string) (osClass, hostname string, exists bool, err error)
+
+	// QueueAgentCommand atomically (a) inserts a row into device_commands
+	// so the next agent poll for deviceID picks it up AND (b) stores the
+	// device_commands.id on the federation command row's agent_cmd_id
+	// column. Persisting the handle keys the orphan recovery in
+	// resumeInFlight (codex review of PR #26 round 2 #2): without it a
+	// process crash between INSERT and the agent's terminal result would
+	// leave the pending device_commands row in place and the agent on its
+	// next poll would still run the restart even though the federation
+	// command was marked failed(agent_unreachable).
+	//
+	// The agent-side transport is the existing pre-federation
+	// device_commands table; F4b does NOT introduce a new agent RPC.
+	QueueAgentCommand(ctx context.Context, correlationID, deviceID, cmdType, cmdBody string) (agentCmdID string, err error)
+
+	// WaitAgentCommand polls device_commands by agentCmdID until status is
+	// 'completed' or 'failed', or the deadline elapses. Returns the agent's
+	// reported status + output. A deadline timeout returns ("", "", error)
+	// — the dispatcher maps that to agent_unreachable.
+	WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (status, output string, err error)
+
+	// CancelAgentCommand transitions a 'pending' device_commands row to
+	// 'failed' so a slow / offline agent that polls AFTER the dispatcher
+	// timed out will not still pick up and run the command. CAS on
+	// status='pending' is idempotent: if the agent already started the row
+	// (status='completed'|'failed'), the no-op is the right outcome — the
+	// row is already terminal.
+	CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error
+
+	// GetAgentResult returns the current device_commands.status + output for
+	// agentCmdID. exists=false means the row never existed (e.g. a stale
+	// agent_cmd_id whose insert had been rolled back). Used by resumeInFlight
+	// to detect commands the agent completed while the dispatcher was down
+	// (codex review of PR #26 round 3 #4) so the federation row inherits the
+	// real terminal result instead of being clobbered with agent_unreachable.
+	GetAgentResult(ctx context.Context, agentCmdID string) (status, output string, exists bool, err error)
+
+	// MarkDeliveredToEndpoint transitions commands.state 'received' →
+	// 'delivered_to_endpoint' via CAS (RowsAffected==1 means we won),
+	// stamping delivered_to_endpoint_at = now. Returns false on CAS miss
+	// so the dispatcher can skip the rest of its per-row work without
+	// surfacing it as an error.
+	MarkDeliveredToEndpoint(ctx context.Context, correlationID string) (transitioned bool, err error)
+
+	// MarkResult transitions any non-terminal state →
+	// succeeded|failed|cancelled, setting result_status + result_message +
+	// terminal_at. CAS-misses are benign (already terminal); the
+	// transitioned bool tells the dispatcher whether to push the
+	// command.result event.
+	MarkResult(ctx context.Context, correlationID, status, message string) (transitioned bool, err error)
+
+	// MarkCancelledIfReceived transitions state='received' → 'cancelled'
+	// via CAS, returning transitioned=true on the winning UPDATE. The poll
+	// handler calls this for every correlation_id in the response's
+	// cancelled_correlation_ids list BEFORE dispatch — a command already
+	// past 'received' (delivered_to_endpoint or beyond) was handed to the
+	// agent and runs to completion (Decision 6 cancel-window cutoff).
+	MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (transitioned bool, err error)
+
+	// RecordEmittedState updates last_emitted_state for a correlation_id
+	// after the matching command.* event has been confirmed by Vantage's
+	// /api/edge/events handler (HTTP 200). Pairs with PickStaleEmissions
+	// for the outbox retry loop (codex review of PR #26 round 1 #4).
+	RecordEmittedState(ctx context.Context, correlationID, state string) error
+
+	// PickStaleEmissions returns rows whose local state has advanced past
+	// last_emitted_state (i.e. an event was attempted while Vantage was
+	// unreachable). The dispatcher tick re-emits the event for each so
+	// Vantage's view of the command converges even after a transient
+	// outage. state='received' is excluded — no event is sent at that
+	// stage.
+	PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error)
+}
+
+// ReceivedCommand is the dispatcher's view of a single state='received' row
+// picked for delivery to the agent. The command_params are the raw bytes
+// the dispatcher type-asserts per command_type.
+type ReceivedCommand struct {
+	CorrelationID    string
+	TargetEndpointID string
+	CommandType      string
+	CommandParams    json.RawMessage
+	ReceivedAt       int64
+}
+
+// InFlightCommand is the dispatcher's view of a state='delivered_to_endpoint'
+// row whose agent result is still being awaited. The dispatcher uses
+// DeliveredToEndpointAt to enforce the dispatch-to-result timeout across
+// process restarts. AgentCmdID is the persisted device_commands handle —
+// resumeInFlight cancels it before terminal-failing the row (codex review
+// of PR #26 round 2 #2).
+type InFlightCommand struct {
+	CorrelationID         string
+	TargetEndpointID      string
+	CommandType           string
+	CommandParams         json.RawMessage
+	DeliveredToEndpointAt int64
+	AgentCmdID            string
+}
+
+// StaleEmission is one row whose local state has advanced past
+// last_emitted_state. The dispatcher re-emits the appropriate event for
+// the current state; ResultStatus + ResultMessage are populated for
+// terminal states so the retry carries the same payload the original
+// emit would have. LastEmittedState lets the dispatcher detect a missing
+// prerequisite event (e.g. terminal state but delivered_to_endpoint was
+// never confirmed) so it can replay precursors in order — Vantage's
+// state-machine CAS rejects out-of-order transitions and would otherwise
+// strand the row permanently (codex review of PR #26 round 3 #1).
+type StaleEmission struct {
+	CorrelationID    string
+	State            string
+	LastEmittedState string
+	ResultStatus     string
+	ResultMessage    string
+	// DeliveredToEndpointAt is 0 when the row never reached
+	// delivered_to_endpoint locally (e.g. a pre-dispatch CAS-miss or a
+	// QueueAgentCommand-time ErrEndpointDisappeared). The dispatcher uses
+	// this to suppress the round-3 precursor replay when the device never
+	// received work (codex review of PR #26 round 4 #4); synthesising
+	// delivered_to_endpoint for a row whose dispatch failed before the
+	// agent insert would lie to Vantage.
+	DeliveredToEndpointAt int64
+}
+
 // ---- Sentinel errors ----
 //
 // Any new sentinel that federation.Bootstrap (or Register) can surface MUST
@@ -201,6 +465,12 @@ var (
 	// ErrProtocolViolation is returned when Vantage's response breaks the F2
 	// contract — e.g. a 200 poll response with no audit_chain_head.
 	ErrProtocolViolation = errors.New("federation: vantage protocol violation")
+	// ErrEndpointDisappeared signals the target device row vanished between
+	// LookupDevice and the QueueAgentCommand insert (codex review of PR #26
+	// round 3 #2). The dispatcher maps it to dispatchFailureEndpointUnknown
+	// so the operator sees the same terminal reason as a fresh
+	// device-unknown lookup miss.
+	ErrEndpointDisappeared = errors.New("federation: target endpoint disappeared during dispatch")
 )
 
 // VersionRefusedError carries Vantage's version-refusal detail (426).
@@ -369,8 +639,9 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 		return PollResponse{}, fmt.Errorf("federation: poll: read chain head: %w", err)
 	}
 	req := PollRequest{
-		EdgeVersion:    c.edgeVersion,
-		AuditChainHead: ChainHead{Seq: seq, Signature: sig},
+		EdgeVersion:          c.edgeVersion,
+		AuditChainHead:       ChainHead{Seq: seq, Signature: sig},
+		SupportsCancelSignal: true,
 	}
 	status, body, hdr, err := c.post(ctx, "/api/edge/poll", token, req)
 	if err != nil {
@@ -399,6 +670,43 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 		// that is already dead (codex round 7).
 		if resp.NewEdgeToken != "" && resp.NewTokenExpiresAt <= time.Now().Unix() {
 			return PollResponse{}, fmt.Errorf("%w: new_edge_token provided but new_token_expires_at (%d) is not in the future", ErrProtocolViolation, resp.NewTokenExpiresAt)
+		}
+		// F4b validation: each Command must carry non-empty correlation_id,
+		// non-empty target_endpoint_id, a recognised command_type, and a
+		// non-empty command_params payload (codex review of PR #26 round 2
+		// #6 — an absent params field stays as nil json.RawMessage and the
+		// Postgres JSONB NOT NULL insert would fail PersistReceived for the
+		// whole batch without acking, redelivering the malformed batch
+		// forever).
+		for i, cmd := range resp.Commands {
+			if cmd.CorrelationID == "" {
+				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] missing correlation_id", ErrProtocolViolation, i)
+			}
+			if cmd.TargetEndpointID == "" {
+				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] missing target_endpoint_id (correlation_id=%s)", ErrProtocolViolation, i, cmd.CorrelationID)
+			}
+			if !AllowedCommandTypes[cmd.CommandType] {
+				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] unknown command_type %q (correlation_id=%s)", ErrProtocolViolation, i, cmd.CommandType, cmd.CorrelationID)
+			}
+			if len(cmd.CommandParams) == 0 {
+				return PollResponse{}, fmt.Errorf("%w: poll response commands[%d] missing command_params (correlation_id=%s)", ErrProtocolViolation, i, cmd.CorrelationID)
+			}
+		}
+		// F4b validation: cancelled_correlation_ids entries must be non-empty.
+		// An empty string here would silently no-op at Edge while masking a
+		// Vantage-side bug.
+		for i, cid := range resp.CancelledCorrelationIDs {
+			if cid == "" {
+				return PollResponse{}, fmt.Errorf("%w: poll response cancelled_correlation_ids[%d] is empty", ErrProtocolViolation, i)
+			}
+		}
+		// cancel_signal_complete MUST be present (codex round 2 #5). A
+		// missing field decodes to nil; the runtime cannot distinguish
+		// "Vantage doesn't know about cancel signals" from "Vantage said
+		// degraded". Reject as protocol violation; Vantage version skew is
+		// the operator's problem to resolve.
+		if resp.CancelSignalComplete == nil {
+			return PollResponse{}, fmt.Errorf("%w: poll response missing cancel_signal_complete", ErrProtocolViolation)
 		}
 		// Atomic-persist contract (F2): the old token is dead the
 		// instant Vantage issued the new one. Persist before returning
@@ -430,6 +738,84 @@ func (c *Client) Poll(ctx context.Context) (PollResponse, error) {
 		return PollResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
 	default:
 		return PollResponse{}, unexpectedStatus("poll", status, body)
+	}
+}
+
+// AckCommands acks a batch of correlation_ids the Edge has persisted locally
+// (F4b Decision 2 — persist-then-ack). Idempotent at Vantage: re-acking an
+// already-delivered command is a benign no-op. The Edge sends every
+// correlation_id from the poll's commands list (both newly persisted and
+// re-delivered) in each batch.
+//
+// Returns the number Vantage marked as newly transitioned to
+// delivered_to_edge (re-acks count zero). The runtime treats AckCommands as
+// fire-and-recoverable: if it fails, the next poll re-delivers and re-acks.
+func (c *Client) AckCommands(ctx context.Context, correlationIDs []string) (AckCommandsResponse, error) {
+	token, _, err := c.tokenStore.Get()
+	if err != nil {
+		return AckCommandsResponse{}, fmt.Errorf("federation: ack commands: read token: %w", err)
+	}
+	req := AckCommandsRequest{AckedCorrelationIDs: correlationIDs}
+	status, body, hdr, err := c.post(ctx, "/api/edge/commands/ack", token, req)
+	if err != nil {
+		return AckCommandsResponse{}, err
+	}
+	switch status {
+	case http.StatusOK:
+		var resp AckCommandsResponse
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return AckCommandsResponse{}, fmt.Errorf("federation: ack commands: decode response: %w", derr)
+		}
+		if resp.Acked < 0 {
+			return AckCommandsResponse{}, fmt.Errorf("%w: ack response acked is negative (%d)", ErrProtocolViolation, resp.Acked)
+		}
+		return resp, nil
+	case http.StatusUnauthorized:
+		if parseAPIError(body).codeString() == "token_concurrently_rotated" {
+			return AckCommandsResponse{}, ErrTokenRotatedConcurrently
+		}
+		return AckCommandsResponse{}, ErrTokenExpired
+	case http.StatusTooManyRequests:
+		return AckCommandsResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
+	default:
+		return AckCommandsResponse{}, unexpectedStatus("ack commands", status, body)
+	}
+}
+
+// SyncTags pushes the Edge's current tag → endpoint_ids membership map to
+// Vantage (F4b Decision 7). Wipe-and-replace semantics at Vantage: prior
+// memberships for this Edge are dropped and the supplied set is installed
+// in one tx. Vantage uses this mirror to expand operator tag-targets into
+// explicit endpoint_ids at enqueue time.
+func (c *Client) SyncTags(ctx context.Context, tags []TagSync) (SyncTagsResponse, error) {
+	token, _, err := c.tokenStore.Get()
+	if err != nil {
+		return SyncTagsResponse{}, fmt.Errorf("federation: sync tags: read token: %w", err)
+	}
+	req := SyncTagsRequest{Tags: tags}
+	status, body, hdr, err := c.post(ctx, "/api/edge/tags/sync", token, req)
+	if err != nil {
+		return SyncTagsResponse{}, err
+	}
+	switch status {
+	case http.StatusOK:
+		var resp SyncTagsResponse
+		if derr := json.Unmarshal(body, &resp); derr != nil {
+			return SyncTagsResponse{}, fmt.Errorf("federation: sync tags: decode response: %w", derr)
+		}
+		if resp.SyncedTags < 0 || resp.SyncedMemberships < 0 {
+			return SyncTagsResponse{}, fmt.Errorf("%w: sync tags response counts negative (tags=%d memberships=%d)", ErrProtocolViolation, resp.SyncedTags, resp.SyncedMemberships)
+		}
+		return resp, nil
+	case http.StatusUnauthorized:
+		if parseAPIError(body).codeString() == "token_concurrently_rotated" {
+			return SyncTagsResponse{}, ErrTokenRotatedConcurrently
+		}
+		return SyncTagsResponse{}, ErrTokenExpired
+	case http.StatusTooManyRequests:
+		return SyncTagsResponse{}, &RateLimitedError{RetryAfter: retryAfter(hdr)}
+	default:
+		return SyncTagsResponse{}, unexpectedStatus("sync tags", status, body)
 	}
 }
 

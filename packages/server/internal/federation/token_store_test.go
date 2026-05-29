@@ -11,14 +11,30 @@ import (
 	"time"
 
 	"vaporrmm/server/internal/crypto"
+	"vaporrmm/server/internal/db"
 )
 
 // The crypto package's init() requires SECRETS_ENCRYPTION_KEY at process
 // start (or it os.Exit(1)s), matching CI. TestMain then pins a known key
-// so encryption is deterministic across this package's tests.
+// so encryption is deterministic across this package's tests, AND brings
+// up a SQLite memory DB so the F4b dispatcher / poll handler can call
+// events.AuditLogTenantSync without panicking (audit writes to db.DB).
 func TestMain(m *testing.M) {
 	if err := crypto.SetKeyForTests("fmZn0pFd/f58gKeknlaECEbcMDh5oQ+nRhFB/sAMScY="); err != nil {
 		panic(err)
+	}
+	// Init an in-memory SQLite for the audit + commands table so the F4b
+	// dispatcher and poll handler can write audit rows without a real DB
+	// (test env). file::memory:?cache=shared lets multiple driver
+	// connections see the same in-memory DB — :memory: alone is per-
+	// connection and the dispatcher goroutine pool would see different
+	// empty DBs from the goroutine running migrations.
+	if db.DB == nil {
+		_ = os.Setenv("DATABASE_PATH", "file::memory:?cache=shared")
+		if err := db.Init(); err != nil {
+			panic(fmt.Sprintf("federation tests: db.Init: %v", err))
+		}
+		db.DB.DB.SetMaxOpenConns(1)
 	}
 	os.Exit(m.Run())
 }

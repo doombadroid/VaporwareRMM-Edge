@@ -1289,6 +1289,135 @@ func RunMigrations(dialect string) error {
 			);
 			CREATE INDEX IF NOT EXISTS idx_vantage_checkpoints_recorded_at ON vantage_audit_checkpoints(recorded_at);`,
 		},
+		{
+			Version: "054",
+			Name:    "f4b_commands_table",
+			// F4b federation (#22 Q1/Q4/Q5/Q6). Edge-side mirror of the
+			// command lifecycle. Vantage owns the authoritative queue; the
+			// Edge persists every command it receives via /api/edge/poll
+			// before dispatching to the agent (Decision 1: Vantage primary +
+			// Edge mirror; Decision 2: persist-then-ack).
+			//
+			// Edge state machine is smaller than Vantage's: the operator-
+			// facing queued/delivered_to_edge/expired states live on Vantage.
+			// On Edge, a command starts at 'received' (persisted from poll,
+			// not yet dispatched), moves through delivered_to_endpoint and
+			// optionally 'executing' (kept in CHECK for forward compat; F4b
+			// dispatch transitions delivered_to_endpoint→succeeded|failed
+			// directly because the agent's polling RPC has no started signal),
+			// and terminates at succeeded|failed|cancelled. 'cancelled' is the
+			// F4b cancel-signal landing state — Vantage's poll response carries
+			// cancelled_correlation_ids and the Edge drops the row before
+			// dispatch (Decision 6 cancel-window restoration; see
+			// VaporwareRMM-Vantage#3).
+			//
+			// correlation_id is UNIQUE — Decision 4 idempotency anchor.
+			// ON CONFLICT (correlation_id) DO NOTHING in the poll handler
+			// dedupes re-deliveries (Vantage may re-poll a delivered_to_edge
+			// row if a prior ack was lost).
+			//
+			// command_params is JSONB on Postgres for structured query and
+			// TEXT on SQLite. id is INTEGER AUTOINCREMENT vs BIGSERIAL per
+			// the dialect-split convention from migration 053.
+			SQL: `CREATE TABLE IF NOT EXISTS commands (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				correlation_id TEXT NOT NULL UNIQUE,
+				target_endpoint_id TEXT NOT NULL,
+				command_type TEXT NOT NULL CHECK (command_type IN ('restart_service')),
+				command_params TEXT NOT NULL,
+				state TEXT NOT NULL CHECK (state IN (
+					'received', 'delivered_to_endpoint', 'executing',
+					'succeeded', 'failed', 'cancelled'
+				)),
+				result_status TEXT,
+				result_message TEXT,
+				received_at BIGINT NOT NULL,
+				delivered_to_endpoint_at BIGINT,
+				executing_at BIGINT,
+				terminal_at BIGINT
+			);
+			CREATE INDEX IF NOT EXISTS idx_commands_state_active ON commands(state)
+				WHERE state IN ('received', 'delivered_to_endpoint', 'executing');
+			CREATE INDEX IF NOT EXISTS idx_commands_endpoint ON commands(target_endpoint_id);`,
+			PostgresSQL: `CREATE TABLE IF NOT EXISTS commands (
+				id BIGSERIAL PRIMARY KEY,
+				correlation_id TEXT NOT NULL UNIQUE,
+				target_endpoint_id TEXT NOT NULL,
+				command_type TEXT NOT NULL CHECK (command_type IN ('restart_service')),
+				command_params JSONB NOT NULL,
+				state TEXT NOT NULL CHECK (state IN (
+					'received', 'delivered_to_endpoint', 'executing',
+					'succeeded', 'failed', 'cancelled'
+				)),
+				result_status TEXT,
+				result_message TEXT,
+				received_at BIGINT NOT NULL,
+				delivered_to_endpoint_at BIGINT,
+				executing_at BIGINT,
+				terminal_at BIGINT
+			);
+			CREATE INDEX IF NOT EXISTS idx_commands_state_active ON commands(state)
+				WHERE state IN ('received', 'delivered_to_endpoint', 'executing');
+			CREATE INDEX IF NOT EXISTS idx_commands_endpoint ON commands(target_endpoint_id);`,
+		},
+		{
+			Version: "055",
+			Name:    "f4b_commands_last_emitted_state",
+			// F4b lifecycle event outbox (codex review of PR #26 round 1 #4).
+			// Vantage's view of a command lags Edge's local state if a
+			// command.delivered_to_endpoint or command.result event was emit-
+			// attempted while Vantage was temporarily unreachable. Without an
+			// outbox the event is lost and Vantage stays parked on the prior
+			// state even after the local row reached terminal. Tracking the
+			// last successfully-emitted state lets the dispatcher tick
+			// re-attempt every row where the local state has advanced past
+			// what Vantage has been told. NULL = no event for this row has
+			// been emitted yet; non-NULL = the named state was confirmed sent.
+			SQL: `ALTER TABLE commands ADD COLUMN last_emitted_state TEXT;`,
+		},
+		{
+			Version: "056",
+			Name:    "f4b_commands_agent_cmd_id",
+			// F4b orphan recovery (codex review of PR #26 round 2 #2).
+			// Without persisting the device_commands.id assigned during
+			// QueueAgentCommand, a process restart between MarkDelivered-
+			// ToEndpoint and the agent's terminal result leaves the
+			// pending device_commands row in place; the agent on its next
+			// poll would still run the command even though Edge already
+			// marked the federation command failed(agent_unreachable).
+			// Storing the agent_cmd_id lets resumeInFlight call
+			// CancelAgentCommand on the orphan before terminal-failing
+			// the row.
+			SQL: `ALTER TABLE commands ADD COLUMN agent_cmd_id TEXT;`,
+		},
+		{
+			Version: "057",
+			Name:    "f4b_commands_acked_at",
+			// F4b dispatch-gate-on-ack (codex review of PR #26 round 4 #2).
+			// PersistReceived inserts the row in state='received' before
+			// AckCommands runs; an ack-endpoint outage left the row
+			// dispatchable while Vantage still saw it as queued and
+			// cancellable. Holding dispatch until acked_at IS NOT NULL
+			// closes the cancel-while-dispatched race. acked_at NULL after
+			// persist; SET on the first successful ack for this row.
+			SQL: `ALTER TABLE commands ADD COLUMN acked_at INTEGER;`,
+		},
+		{
+			Version: "058",
+			Name:    "f4b_device_commands_started_at",
+			// F4b agent-side claim (codex review of PR #26 round 4 #5). The
+			// agent's GET /agent/:hostname/commands handler returns
+			// status='pending' rows without marking them in-progress, so a
+			// long-running restart was indistinguishable from "not yet
+			// fetched" — CancelAgentCommand would CAS 'pending'→'failed'
+			// while the agent was mid-execution, producing a wrong
+			// agent_unreachable on the federation row and a UPDATE race
+			// against the agent's eventual /results POST. started_at IS
+			// NULL means the agent has not yet claimed the row; the agent
+			// GET handler stamps it on claim, and CancelAgentCommand only
+			// cancels claim-free rows.
+			SQL: `ALTER TABLE device_commands ADD COLUMN started_at INTEGER;`,
+		},
 	}
 
 	for _, m := range migrations {
