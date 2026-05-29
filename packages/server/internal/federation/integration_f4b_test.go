@@ -116,7 +116,7 @@ func integrationEdge(t *testing.T, v *integrationVantage) *Runtime {
 		ChainHead: &memChainHead{seq: 1, sig: "edgesig"}, Checkpoint: &memCheckpoint{},
 	})
 	rt := NewRuntime(c, 5*time.Millisecond)
-	rt.SetCommandStore(NewDBCommandStore())
+	rt.SetCommandStore(NewDBCommandStore(""))
 	rt.Start(context.Background())
 	t.Cleanup(rt.Stop)
 	return rt

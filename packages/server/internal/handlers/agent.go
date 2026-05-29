@@ -499,27 +499,67 @@ func RegisterAgentRoutes(app *fiber.App, cfg Config) {
 			return c.Status(fiber.StatusForbidden).JSON(fiber.Map{"error": "Hostname mismatch"})
 		}
 
-		rows, err := db.DB.Query(
-			`SELECT payload FROM device_commands WHERE device_id = ? AND status = 'pending' ORDER BY created_at ASC`, deviceID,
+		// Codex review of PR #26 (federation F4b) round 4 #5: an agent
+		// fetch must claim the rows by stamping started_at = now. Without
+		// the claim CancelAgentCommand could CAS 'pending'→'failed' on a
+		// row the agent has already picked up and is mid-execution,
+		// racing the agent's eventual /results POST. The federation
+		// dispatcher uses started_at IS NULL as the safe-to-cancel
+		// predicate. Two-phase claim (SELECT then UPDATE in a tx) instead
+		// of UPDATE ... RETURNING so the path stays portable across
+		// SQLite + Postgres without dialect-specific RETURNING shapes.
+		tx, err := db.DB.Begin()
+		if err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to begin tx"})
+		}
+		defer func() { _ = tx.Rollback() }()
+		rows, err := tx.Query(
+			`SELECT id, payload FROM device_commands WHERE device_id = ? AND status = 'pending' AND started_at IS NULL ORDER BY created_at ASC`, deviceID,
 		)
 		if err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to query commands"})
 		}
-		defer rows.Close()
-
-		commands := []models.CommandRequest{}
+		type pendingRow struct {
+			id      string
+			payload string
+		}
+		var pending []pendingRow
 		for rows.Next() {
-			var payload string
-			if err := rows.Scan(&payload); err != nil {
+			var pr pendingRow
+			if err := rows.Scan(&pr.id, &pr.payload); err != nil {
 				continue
 			}
-			var cmd models.CommandRequest
-			if err := json.Unmarshal([]byte(payload), &cmd); err == nil {
-				commands = append(commands, cmd)
-			}
+			pending = append(pending, pr)
 		}
 		if err := rows.Err(); err != nil {
 			slog.Warn("rows iteration error", "error", err)
+		}
+		rows.Close()
+		now := time.Now().Unix()
+		commands := []models.CommandRequest{}
+		for _, pr := range pending {
+			res, err := tx.Exec(
+				`UPDATE device_commands SET started_at = ? WHERE id = ? AND status = 'pending' AND started_at IS NULL`,
+				now, pr.id,
+			)
+			if err != nil {
+				slog.Warn("device_commands claim update failed", "error", err, "id", pr.id)
+				continue
+			}
+			ra, _ := res.RowsAffected()
+			if ra == 0 {
+				// Another worker claimed it (dispatcher CancelAgentCommand
+				// or a duplicate agent fetch) — skip; don't hand the agent
+				// a row it can't safely run.
+				continue
+			}
+			var cmd models.CommandRequest
+			if err := json.Unmarshal([]byte(pr.payload), &cmd); err == nil {
+				commands = append(commands, cmd)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to commit claim"})
 		}
 		return c.JSON(commands)
 	})

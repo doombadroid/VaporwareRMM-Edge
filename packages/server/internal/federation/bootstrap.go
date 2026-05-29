@@ -422,8 +422,10 @@ type bootstrapDeps struct {
 	// head to attest) and records the pairing. Injectable for tests.
 	auditPaired func(edgeID, vantageURL string)
 	// startLoop starts the federation poll loop after a successful pair,
-	// with the poll interval Vantage assigned at registration.
-	startLoop func(client *Client, interval time.Duration)
+	// with the poll interval Vantage assigned at registration. tenantID
+	// scopes federated dispatch + tag sync to the paired tenant (codex
+	// review of PR #26 round 4 #3).
+	startLoop func(client *Client, interval time.Duration, tenantID string)
 	// Identity-poll schedule; zero values fall back to the package defaults
 	// (production). Tests inject tiny values to keep polling fast.
 	identityPollTimeout    time.Duration
@@ -449,7 +451,9 @@ func Bootstrap(ctx context.Context, b EnrollmentBundle, edgeVersion string) erro
 			events.AuditLogTenantSync("default", "system", "federation.paired", "federation", edgeID,
 				"paired with Vantage at "+vantageURL, "")
 		},
-		startLoop: func(client *Client, interval time.Duration) { startRuntime(client, interval) },
+		startLoop: func(client *Client, interval time.Duration, tenantID string) {
+			startRuntime(client, interval, tenantID)
+		},
 	})
 }
 
@@ -607,7 +611,7 @@ func bootstrapWith(ctx context.Context, b EnrollmentBundle, d bootstrapDeps) err
 		// Honor the poll interval Vantage assigned at registration (#22 Q1
 		// allows a per-Edge cadence); 0/unset falls back to the default via
 		// NewRuntime (codex round-5 #1).
-		d.startLoop(client, time.Duration(resp.PollIntervalSeconds)*time.Second)
+		d.startLoop(client, time.Duration(resp.PollIntervalSeconds)*time.Second, b.TenantID)
 	}
 	slog.Info("federation bootstrap: paired with Vantage", "edge_id", resp.EdgeID, "vantage_url", b.VantageURL)
 	return nil

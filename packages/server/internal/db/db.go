@@ -1390,6 +1390,34 @@ func RunMigrations(dialect string) error {
 			// the row.
 			SQL: `ALTER TABLE commands ADD COLUMN agent_cmd_id TEXT;`,
 		},
+		{
+			Version: "057",
+			Name:    "f4b_commands_acked_at",
+			// F4b dispatch-gate-on-ack (codex review of PR #26 round 4 #2).
+			// PersistReceived inserts the row in state='received' before
+			// AckCommands runs; an ack-endpoint outage left the row
+			// dispatchable while Vantage still saw it as queued and
+			// cancellable. Holding dispatch until acked_at IS NOT NULL
+			// closes the cancel-while-dispatched race. acked_at NULL after
+			// persist; SET on the first successful ack for this row.
+			SQL: `ALTER TABLE commands ADD COLUMN acked_at INTEGER;`,
+		},
+		{
+			Version: "058",
+			Name:    "f4b_device_commands_started_at",
+			// F4b agent-side claim (codex review of PR #26 round 4 #5). The
+			// agent's GET /agent/:hostname/commands handler returns
+			// status='pending' rows without marking them in-progress, so a
+			// long-running restart was indistinguishable from "not yet
+			// fetched" — CancelAgentCommand would CAS 'pending'→'failed'
+			// while the agent was mid-execution, producing a wrong
+			// agent_unreachable on the federation row and a UPDATE race
+			// against the agent's eventual /results POST. started_at IS
+			// NULL means the agent has not yet claimed the row; the agent
+			// GET handler stamps it on claim, and CancelAgentCommand only
+			// cancels claim-free rows.
+			SQL: `ALTER TABLE device_commands ADD COLUMN started_at INTEGER;`,
+		},
 	}
 
 	for _, m := range migrations {

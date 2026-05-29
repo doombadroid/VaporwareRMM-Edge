@@ -27,6 +27,12 @@ type Runtime struct {
 	client       *Client
 	interval     time.Duration
 	commandStore CommandStore
+	// tenantID is the paired tenant from FederationConfig. F4b scopes
+	// federated dispatch + tag sync to this tenant (codex review of PR #26
+	// round 4 #3) so a Vantage command naming a foreign endpoint_id, or a
+	// tag-sync push containing other tenants' device ids, cannot escape
+	// the pairing.
+	tenantID string
 
 	startMu sync.Mutex
 	cancel  context.CancelFunc
@@ -87,6 +93,15 @@ func (r *Runtime) SetCommandStore(s CommandStore) {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 	r.commandStore = s
+}
+
+// SetTenantID records the paired tenant. F4b dispatch + tag sync scope to
+// it (codex review of PR #26 round 4 #3). Empty tenantID falls back to
+// 'default' for backwards compatibility with pre-multi-tenant Edge configs.
+func (r *Runtime) SetTenantID(id string) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+	r.tenantID = id
 }
 
 // Start launches the poll goroutine. Calling Start on an already-running
@@ -269,9 +284,19 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 			if _, aerr := r.client.AckCommands(ctx, ackIDs); aerr != nil {
 				slog.Error("federation poll: ack commands", "error", aerr,
 					"acked", len(ackIDs), "newly_persisted", len(newIDs))
-				// Recoverable — next poll re-delivers and re-acks.
-			} else if len(newIDs) > 0 {
-				slog.Info("federation poll: persisted new commands", "count", len(newIDs))
+				// Codex round 4 #2: rows stay acked_at IS NULL on failure
+				// so PickReceived skips them until a later poll's re-ack
+				// succeeds. Without this gate Vantage would still see the
+				// rows as 'queued' (cancellable) while the dispatcher
+				// already handed them to the agent — operator-cancel-mid-
+				// dispatch race.
+			} else {
+				if merr := r.commandStore.MarkAcked(ctx, ackIDs, time.Now().Unix()); merr != nil {
+					slog.Warn("federation poll: mark acked", "error", merr, "count", len(ackIDs))
+				}
+				if len(newIDs) > 0 {
+					slog.Info("federation poll: persisted new commands", "count", len(newIDs))
+				}
 			}
 		}
 	}

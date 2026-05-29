@@ -84,7 +84,7 @@ func bootstrapTestDeps(t *testing.T, ts tailscaleJoiner, store TokenStore, hc *h
 		configPath:  filepath.Join(dir, "federation.json"),
 		jwtKeyPath:  filepath.Join(dir, "jwt.enc"),
 		auditPaired: func(edgeID, vantageURL string) { *audited = true },
-		startLoop:   func(c *Client, _ time.Duration) { *started = c },
+		startLoop:   func(c *Client, _ time.Duration, _ string) { *started = c },
 		// Fast identity polling so empty-identity tests don't sit on the
 		// 4-minute production budget.
 		identityPollTimeout:    100 * time.Millisecond,
@@ -534,7 +534,7 @@ func intervalCaptureDeps(t *testing.T, srv *httptest.Server, got *time.Duration)
 		configPath:  filepath.Join(dir, "federation.json"),
 		jwtKeyPath:  filepath.Join(dir, "jwt.enc"),
 		auditPaired: func(string, string) {},
-		startLoop:   func(_ *Client, iv time.Duration) { *got = iv },
+		startLoop:   func(_ *Client, iv time.Duration, _ string) { *got = iv },
 	}
 }
 

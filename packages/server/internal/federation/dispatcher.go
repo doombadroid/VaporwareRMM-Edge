@@ -139,6 +139,25 @@ func (r *Runtime) resumeInFlight(ctx context.Context) {
 					}
 					continue
 				}
+				// Codex round 4 #1: if the agent row is still pending and
+				// the DispatchTimeout budget hasn't elapsed (a normal Edge
+				// restart inside the 90s wait window), re-spawn a waiter
+				// for the remaining budget instead of cancelling+failing.
+				// Without this every restart during the normal wait
+				// turned a healthy in-flight command into a spurious
+				// agent_unreachable.
+				if exists && status == "pending" && cmd.DeliveredToEndpointAt > 0 {
+					elapsed := time.Since(time.Unix(cmd.DeliveredToEndpointAt, 0))
+					if elapsed < DispatchTimeout {
+						remaining := DispatchTimeout - elapsed
+						r.wg.Add(1)
+						go func(cmd InFlightCommand, remaining time.Duration) {
+							defer r.wg.Done()
+							r.awaitInFlightTerminal(ctx, cmd, time.Now().Add(remaining))
+						}(cmd, remaining)
+						continue
+					}
+				}
 				if cerr := r.commandStore.CancelAgentCommand(ctx, cmd.AgentCmdID, "dispatcher restart"); cerr != nil {
 					slog.Warn("dispatcher: cancel orphan agent command",
 						"error", cerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", cmd.AgentCmdID)
@@ -312,6 +331,51 @@ func (r *Runtime) dispatchOne(ctx context.Context, cmd ReceivedCommand) {
 	}
 }
 
+// awaitInFlightTerminal waits for the agent's terminal result on an
+// already-delivered command picked up by resumeInFlight (codex review of
+// PR #26 round 4 #1). It shares the wait-then-mark shape with the tail
+// of dispatchOne but skips the pre-dispatch CAS + delivered_to_endpoint
+// event (both already happened in the prior process). On deadline
+// elapse we fall through to the same cancel-then-fail path as
+// dispatchOne so a slow agent doesn't keep executing past the original
+// budget.
+func (r *Runtime) awaitInFlightTerminal(ctx context.Context, cmd InFlightCommand, deadline time.Time) {
+	status, output, werr := r.commandStore.WaitAgentCommand(ctx, cmd.AgentCmdID, deadline)
+	if werr != nil {
+		if cerr := r.commandStore.CancelAgentCommand(ctx, cmd.AgentCmdID, "dispatch timeout (resumed)"); cerr != nil {
+			slog.Warn("dispatcher: cancel agent command (resumed) failed",
+				"error", cerr, "correlation_id", cmd.CorrelationID, "agent_cmd_id", cmd.AgentCmdID)
+		}
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentUnreachable, werr.Error())
+		return
+	}
+	var resultStatus, resultMessage string
+	switch status {
+	case "completed":
+		resultStatus = CommandResultSucceeded
+		resultMessage = truncate(output, 512)
+	case "failed":
+		resultStatus = CommandResultFailed
+		resultMessage = truncate(output, 512)
+	default:
+		r.markFailureAndEmit(ctx, cmd.CorrelationID, dispatchFailureAgentResultMalformed,
+			fmt.Sprintf("agent returned non-terminal status %q (resumed)", status))
+		return
+	}
+	transitioned, rerr := r.commandStore.MarkResult(ctx, cmd.CorrelationID, resultStatus, resultMessage)
+	if rerr != nil {
+		slog.Error("dispatcher: mark result (resumed) failed", "error", rerr, "correlation_id", cmd.CorrelationID)
+		return
+	}
+	if transitioned {
+		auditCommandTransition("command.terminal", cmd.CorrelationID, fmt.Sprintf("status=%s message=%s (resumed-wait)", resultStatus, truncate(resultMessage, 200)))
+		r.emitLifecycleEvent(ctx, EventCommandResult, cmd.CorrelationID, resultStatus, map[string]any{
+			"status":  resultStatus,
+			"message": resultMessage,
+		})
+	}
+}
+
 // markFailureAndEmit is the failure terminal path: CAS-transition the row
 // to failed (no-op if already terminal) and emit command.result(failed).
 // reason becomes the result_message so the operator sees a concrete cause.
@@ -443,11 +507,18 @@ func (r *Runtime) reEmitStaleEvents(ctx context.Context) {
 			// Replay the missing precursor first; only emit the terminal
 			// once Vantage has accepted delivered_to_endpoint. The terminal
 			// event will then be picked up on the NEXT dispatcher tick when
-			// last_emitted_state has advanced to delivered_to_endpoint. The
-			// cancelled state is a special case — a cancel that fires before
-			// dispatch never traversed delivered_to_endpoint locally and
-			// has no agent-side delivery to replay, so emit it directly.
-			if s.LastEmittedState == "" && s.State != "cancelled" {
+			// last_emitted_state has advanced to delivered_to_endpoint.
+			//
+			// Codex round 4 #4: only replay the precursor if the row
+			// actually reached delivered_to_endpoint locally
+			// (delivered_to_endpoint_at > 0). A failure path that never
+			// queued an agent command — endpoint_unknown,
+			// unsupported_os_class, ErrEndpointDisappeared during
+			// QueueAgentCommand — has no delivered event to synthesise; a
+			// blind precursor replay would tell Vantage the device received
+			// work it never did. cancelled also skips the precursor (a
+			// cancel can fire pre-delivery via the cancel signal).
+			if s.LastEmittedState == "" && s.State != "cancelled" && s.DeliveredToEndpointAt > 0 {
 				r.emitLifecycleEvent(ctx, EventCommandDeliveredToEndpoint, s.CorrelationID, "delivered_to_endpoint", nil)
 				continue
 			}

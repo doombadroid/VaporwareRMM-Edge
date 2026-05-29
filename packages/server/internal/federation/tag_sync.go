@@ -2,6 +2,7 @@ package federation
 
 import (
 	"context"
+	"database/sql"
 	"log/slog"
 	"strings"
 	"time"
@@ -52,7 +53,7 @@ func (r *Runtime) runTagSync(ctx context.Context) {
 // tagSyncOnce performs a single tag sync cycle: read devices, build the
 // map, push to Vantage.
 func (r *Runtime) tagSyncOnce(ctx context.Context) {
-	tags, err := computeTagMembership(ctx)
+	tags, err := computeTagMembership(ctx, r.tenantID)
 	if err != nil {
 		slog.Error("tag sync: compute membership failed", "error", err)
 		return
@@ -73,12 +74,26 @@ func (r *Runtime) tagSyncOnce(ctx context.Context) {
 // with no tags contributes nothing. The output is sorted by tag name so
 // the wire bytes are stable across calls for a stable input — easier on
 // Vantage's diff machinery and on integration-test snapshots.
-func computeTagMembership(ctx context.Context) ([]TagSync, error) {
+func computeTagMembership(ctx context.Context, tenantID string) ([]TagSync, error) {
 	// COALESCE(tags,'') defends against pre-existing/manual/imported rows
 	// where devices.tags is NULL — Scan into a plain string would otherwise
 	// fail and abort the entire sync (codex review of PR #26 round 1 #5),
 	// stranding Vantage's tag mirror across every device.
-	rows, err := db.DB.Query(`SELECT id, COALESCE(tags, '') FROM devices`)
+	//
+	// Tenant filter (codex review of PR #26 round 4 #3): without this a
+	// multi-tenant Edge leaks every tenant's device ids into Vantage's
+	// tag mirror for the paired tenant; a Vantage tag-targeted enqueue
+	// then expands into other tenants' devices. Empty tenantID
+	// (legacy/test wiring) skips the filter.
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if tenantID == "" {
+		rows, err = db.DB.Query(`SELECT id, COALESCE(tags, '') FROM devices`)
+	} else {
+		rows, err = db.DB.Query(`SELECT id, COALESCE(tags, '') FROM devices WHERE tenant_id = ?`, tenantID)
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -267,6 +267,13 @@ type CommandStore interface {
 	// previously present). Order matches the input slice (filtered).
 	PersistReceived(ctx context.Context, cmds []Command) (newCorrelationIDs []string, err error)
 
+	// MarkAcked stamps acked_at on the supplied correlation_ids after a
+	// successful /api/edge/commands/ack. PickReceived gates on acked_at IS
+	// NOT NULL — an unacked row stays out of dispatch so a Vantage-side
+	// cancellation that arrives during an ack-outage cannot race a
+	// dispatcher tick (codex review of PR #26 round 4 #2).
+	MarkAcked(ctx context.Context, correlationIDs []string, ackedAt int64) error
+
 	// PickReceived returns up to limit commands currently in state 'received'
 	// that the dispatcher should hand to the agent. The rows are NOT
 	// transitioned here — MarkDeliveredToEndpoint does that under CAS. The
@@ -401,6 +408,14 @@ type StaleEmission struct {
 	LastEmittedState string
 	ResultStatus     string
 	ResultMessage    string
+	// DeliveredToEndpointAt is 0 when the row never reached
+	// delivered_to_endpoint locally (e.g. a pre-dispatch CAS-miss or a
+	// QueueAgentCommand-time ErrEndpointDisappeared). The dispatcher uses
+	// this to suppress the round-3 precursor replay when the device never
+	// received work (codex review of PR #26 round 4 #4); synthesising
+	// delivered_to_endpoint for a row whose dispatch failed before the
+	// agent insert would lie to Vantage.
+	DeliveredToEndpointAt int64
 }
 
 // ---- Sentinel errors ----

@@ -85,6 +85,7 @@ func (m *memCommandStore) CancelAgentCommand(_ context.Context, _, _ string) err
 func (m *memCommandStore) GetAgentResult(_ context.Context, _ string) (string, string, bool, error) {
 	return "", "", false, nil
 }
+func (m *memCommandStore) MarkAcked(_ context.Context, _ []string, _ int64) error  { return nil }
 func (m *memCommandStore) RecordEmittedState(_ context.Context, _, _ string) error { return nil }
 func (m *memCommandStore) PickStaleEmissions(_ context.Context, _ int) ([]StaleEmission, error) {
 	return nil, nil
@@ -123,6 +124,7 @@ type memCmd struct {
 	deliveredToEndpointAt int64
 	lastEmittedState      string
 	agentCmdID            string
+	ackedAt               int64
 }
 
 type memAgentCmd struct {
@@ -154,6 +156,10 @@ func (s *dispatchableCommandStore) seedReceived(c ReceivedCommand) {
 		commandParams:    c.CommandParams,
 		state:            "received",
 		receivedAt:       c.ReceivedAt,
+		// Tests seeding pre-acked rows directly; production goes through
+		// PersistReceived → MarkAcked. Stamp non-zero so PickReceived's
+		// acked_at gate (round 4 #2) lets the dispatcher pick it up.
+		ackedAt: 1,
 	}
 }
 
@@ -197,6 +203,17 @@ func (s *dispatchableCommandStore) PersistReceived(_ context.Context, cmds []Com
 	return newIDs, nil
 }
 
+func (s *dispatchableCommandStore) MarkAcked(_ context.Context, correlationIDs []string, ackedAt int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cid := range correlationIDs {
+		if c, ok := s.cmds[cid]; ok && c.ackedAt == 0 {
+			c.ackedAt = ackedAt
+		}
+	}
+	return nil
+}
+
 func (s *dispatchableCommandStore) PickReceived(_ context.Context, limit int) ([]ReceivedCommand, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -204,6 +221,10 @@ func (s *dispatchableCommandStore) PickReceived(_ context.Context, limit int) ([
 	out := []ReceivedCommand{}
 	for _, c := range s.cmds {
 		if c.state != "received" {
+			continue
+		}
+		// Round 4 #2 ack gate.
+		if c.ackedAt == 0 {
 			continue
 		}
 		out = append(out, ReceivedCommand{
@@ -957,7 +978,7 @@ func TestStartRuntime_PublishesAfterStartAndStopClears(t *testing.T) {
 	c, _ := newTestClient(t, h, ts, &memChainHead{seq: 1, sig: "edgesig"}, &memCheckpoint{})
 	t.Cleanup(Stop)
 
-	rt := startRuntime(c, 15*time.Millisecond)
+	rt := startRuntime(c, 15*time.Millisecond, "default")
 	if currentRuntime() != rt {
 		t.Fatal("startRuntime did not publish the runtime singleton")
 	}

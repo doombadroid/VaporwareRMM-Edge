@@ -18,12 +18,22 @@ import (
 //
 // Single-process Edge (#22 Q10) — no internal concurrency control beyond
 // what Postgres/SQLite already provide for the UPDATE/INSERT statements.
-type DBCommandStore struct{}
+//
+// tenantID is the paired tenant: LookupDevice + QueueAgentCommand filter
+// devices by it so a Vantage command naming a foreign-tenant endpoint_id
+// resolves to exists=false (codex review of PR #26 round 4 #3). The
+// dispatcher then maps it to dispatchFailureEndpointUnknown rather than
+// queueing a restart on the wrong tenant's device.
+type DBCommandStore struct {
+	tenantID string
+}
 
-// NewDBCommandStore constructs a DBCommandStore. There is no per-store
-// state; the type is a marker so the runtime can be configured with a
-// CommandStore interface value rather than reaching into db.DB directly.
-func NewDBCommandStore() *DBCommandStore { return &DBCommandStore{} }
+// NewDBCommandStore constructs a DBCommandStore scoped to the paired
+// tenant. tenantID="" is accepted for tests/legacy single-tenant Edges and
+// matches any tenant — production wiring sets it from FederationConfig.
+func NewDBCommandStore(tenantID string) *DBCommandStore {
+	return &DBCommandStore{tenantID: tenantID}
+}
 
 // PersistReceived inserts each command in state 'received' with received_at
 // = now. ON CONFLICT (correlation_id) DO NOTHING dedupes Vantage re-
@@ -35,7 +45,7 @@ func NewDBCommandStore() *DBCommandStore { return &DBCommandStore{} }
 // across a multi-row INSERT (which would conflate inserts and skipped
 // duplicates). The Edge runs one poll cycle per 15s and Vantage's command
 // delivery cap is 50, so the loop ceiling is bounded.
-func (DBCommandStore) PersistReceived(ctx context.Context, cmds []Command) ([]string, error) {
+func (*DBCommandStore) PersistReceived(ctx context.Context, cmds []Command) ([]string, error) {
 	now := time.Now().Unix()
 	newIDs := make([]string, 0, len(cmds))
 	for _, cmd := range cmds {
@@ -62,13 +72,38 @@ func (DBCommandStore) PersistReceived(ctx context.Context, cmds []Command) ([]st
 	return newIDs, nil
 }
 
+// MarkAcked stamps acked_at = now for the supplied correlation_ids. The
+// dispatcher only picks rows whose acked_at IS NOT NULL (codex review of
+// PR #26 round 4 #2). Called after a successful /api/edge/commands/ack;
+// an ack failure leaves the column NULL and the next poll's re-ack
+// flips it on retry.
+//
+// Idempotent: re-stamping a row already acked is a no-op (the timestamp
+// would only move forward; we keep the original ack-success time so the
+// telemetry stays truthful).
+func (*DBCommandStore) MarkAcked(ctx context.Context, correlationIDs []string, ackedAt int64) error {
+	if len(correlationIDs) == 0 {
+		return nil
+	}
+	for _, cid := range correlationIDs {
+		if _, err := db.DB.Exec(`
+			UPDATE commands SET acked_at = ?
+			WHERE correlation_id = ? AND acked_at IS NULL`,
+			ackedAt, cid,
+		); err != nil {
+			return fmt.Errorf("commands: mark acked %s: %w", cid, err)
+		}
+	}
+	return nil
+}
+
 // PickReceived returns up to limit state='received' commands ordered by
 // received_at ASC so older rows drain first.
-func (DBCommandStore) PickReceived(ctx context.Context, limit int) ([]ReceivedCommand, error) {
+func (*DBCommandStore) PickReceived(ctx context.Context, limit int) ([]ReceivedCommand, error) {
 	rows, err := db.DB.Query(`
 		SELECT correlation_id, target_endpoint_id, command_type, command_params, received_at
 		FROM commands
-		WHERE state = 'received'
+		WHERE state = 'received' AND acked_at IS NOT NULL
 		ORDER BY received_at ASC
 		LIMIT ?`, limit)
 	if err != nil {
@@ -89,7 +124,7 @@ func (DBCommandStore) PickReceived(ctx context.Context, limit int) ([]ReceivedCo
 }
 
 // PickInFlight returns commands awaiting agent result.
-func (DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error) {
+func (*DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCommand, error) {
 	rows, err := db.DB.Query(`
 		SELECT correlation_id, target_endpoint_id, command_type, command_params,
 		       delivered_to_endpoint_at, COALESCE(agent_cmd_id, '')
@@ -120,10 +155,20 @@ func (DBCommandStore) PickInFlight(ctx context.Context, limit int) ([]InFlightCo
 
 // LookupDevice resolves target_endpoint_id → (os_class, hostname). The
 // hostname is the agent-poll path's :hostname segment (devices.hostname).
-func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string, string, bool, error) {
+//
+// Tenant-scoped (codex review of PR #26 round 4 #3): a device id that does
+// not belong to the paired tenantID returns exists=false. An empty
+// tenantID (test wiring / legacy single-tenant Edge) skips the filter.
+func (s *DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string, string, bool, error) {
 	var osClass sql.NullString
 	var hostname string
-	err := db.DB.QueryRow(`SELECT os_class, hostname FROM devices WHERE id = ?`, deviceID).Scan(&osClass, &hostname)
+	var err error
+	if s.tenantID == "" {
+		err = db.DB.QueryRow(`SELECT os_class, hostname FROM devices WHERE id = ?`, deviceID).Scan(&osClass, &hostname)
+	} else {
+		err = db.DB.QueryRow(`SELECT os_class, hostname FROM devices WHERE id = ? AND tenant_id = ?`,
+			deviceID, s.tenantID).Scan(&osClass, &hostname)
+	}
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		return "", "", false, nil
@@ -145,7 +190,7 @@ func (DBCommandStore) LookupDevice(ctx context.Context, deviceID string) (string
 // command path already marshals the full envelope; F4b matches that wire
 // shape so real agents accept the command instead of rejecting it as
 // unsupported and timing out as agent_unreachable.
-func (DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, deviceID, cmdType, cmdBody string) (string, error) {
+func (s *DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, deviceID, cmdType, cmdBody string) (string, error) {
 	if cmdBody == "" {
 		return "", fmt.Errorf("commands: queue agent command: empty body (unsupported os_class?)")
 	}
@@ -174,12 +219,26 @@ func (DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, devi
 	// non-existent device_commands row. Surface the missing-endpoint as a
 	// queue failure so the dispatcher's caller marks the command failed with
 	// endpoint_unknown instead of claiming a delivery that never happened.
-	res, err := tx.Exec(db.DB.Q(`
-		INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
-		SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
-		FROM devices d WHERE d.id = ?`),
-		cmdID, deviceID, cmdType, string(payload), now, deviceID,
-	)
+	//
+	// Codex round 4 #3: tenant filter on the SELECT guarantees that even if
+	// LookupDevice was bypassed (programmer error / future caller) the row
+	// will not be inserted with a foreign tenant's device.
+	var res sql.Result
+	if s.tenantID == "" {
+		res, err = tx.Exec(db.DB.Q(`
+			INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
+			SELECT ?, ?, ?, ?, 'pending', ?, COALESCE(d.tenant_id, 'default')
+			FROM devices d WHERE d.id = ?`),
+			cmdID, deviceID, cmdType, string(payload), now, deviceID,
+		)
+	} else {
+		res, err = tx.Exec(db.DB.Q(`
+			INSERT INTO device_commands (id, device_id, type, payload, status, created_at, tenant_id)
+			SELECT ?, ?, ?, ?, 'pending', ?, d.tenant_id
+			FROM devices d WHERE d.id = ? AND d.tenant_id = ?`),
+			cmdID, deviceID, cmdType, string(payload), now, deviceID, s.tenantID,
+		)
+	}
 	if err != nil {
 		return "", fmt.Errorf("commands: queue agent command: insert device_commands: %w", err)
 	}
@@ -206,7 +265,7 @@ func (DBCommandStore) QueueAgentCommand(ctx context.Context, correlationID, devi
 // (500ms → 1s → 2s → 4s cap) — same shape as the playbook bridge so a
 // 100-concurrent-dispatch storm does not flood the DB. Returns the status
 // + output; a deadline elapse returns (last_status, "", deadline-error).
-func (DBCommandStore) WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (string, string, error) {
+func (*DBCommandStore) WaitAgentCommand(ctx context.Context, agentCmdID string, deadline time.Time) (string, string, error) {
 	wait := 500 * time.Millisecond
 	const maxWait = 4 * time.Second
 	var lastStatus string
@@ -236,7 +295,7 @@ func (DBCommandStore) WaitAgentCommand(ctx context.Context, agentCmdID string, d
 }
 
 // MarkDeliveredToEndpoint CAS-transitions received → delivered_to_endpoint.
-func (DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID string) (bool, error) {
+func (*DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID string) (bool, error) {
 	now := time.Now().Unix()
 	res, err := db.DB.Exec(`
 		UPDATE commands
@@ -258,7 +317,7 @@ func (DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID
 // push. CAS on (correlation_id, state) prevents overwriting a later state's
 // emission with a stale earlier one (an in-flight retry that races a fresh
 // transition).
-func (DBCommandStore) RecordEmittedState(ctx context.Context, correlationID, state string) error {
+func (*DBCommandStore) RecordEmittedState(ctx context.Context, correlationID, state string) error {
 	_, err := db.DB.Exec(`
 		UPDATE commands SET last_emitted_state = ?
 		WHERE correlation_id = ? AND state = ?`,
@@ -274,10 +333,11 @@ func (DBCommandStore) RecordEmittedState(ctx context.Context, correlationID, sta
 // last_emitted_state. state='received' is excluded — no event is emitted
 // at that point. Ordered by received_at ASC so an offline-then-online
 // Edge drains the backlog deterministically.
-func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error) {
+func (*DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]StaleEmission, error) {
 	rows, err := db.DB.Query(`
 		SELECT correlation_id, state, COALESCE(last_emitted_state, ''),
-		       COALESCE(result_status, ''), COALESCE(result_message, '')
+		       COALESCE(result_status, ''), COALESCE(result_message, ''),
+		       COALESCE(delivered_to_endpoint_at, 0)
 		FROM commands
 		WHERE state != 'received'
 		  AND (last_emitted_state IS NULL OR last_emitted_state != state)
@@ -290,7 +350,7 @@ func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]Stal
 	out := []StaleEmission{}
 	for rows.Next() {
 		var s StaleEmission
-		if err := rows.Scan(&s.CorrelationID, &s.State, &s.LastEmittedState, &s.ResultStatus, &s.ResultMessage); err != nil {
+		if err := rows.Scan(&s.CorrelationID, &s.State, &s.LastEmittedState, &s.ResultStatus, &s.ResultMessage, &s.DeliveredToEndpointAt); err != nil {
 			return nil, fmt.Errorf("commands: pick stale emissions scan: %w", err)
 		}
 		out = append(out, s)
@@ -304,7 +364,7 @@ func (DBCommandStore) PickStaleEmissions(ctx context.Context, limit int) ([]Stal
 // commands the agent completed while the dispatcher was offline so the
 // federation command inherits the real terminal status (codex review of
 // PR #26 round 3 #4).
-func (DBCommandStore) GetAgentResult(ctx context.Context, agentCmdID string) (string, string, bool, error) {
+func (*DBCommandStore) GetAgentResult(ctx context.Context, agentCmdID string) (string, string, bool, error) {
 	var status, output sql.NullString
 	err := db.DB.QueryRow(`
 		SELECT status, COALESCE(output, '')
@@ -319,16 +379,24 @@ func (DBCommandStore) GetAgentResult(ctx context.Context, agentCmdID string) (st
 	return status.String, output.String, true, nil
 }
 
-// CancelAgentCommand CAS-transitions a 'pending' device_commands row to
-// 'failed'. Prevents a delayed-poll agent from still picking up and running
-// a command that the dispatcher already gave up on (codex review of PR #26
-// round 1 #6).
-func (DBCommandStore) CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error {
+// CancelAgentCommand CAS-transitions a 'pending', not-yet-claimed
+// device_commands row to 'failed'. Prevents a delayed-poll agent from
+// still picking up and running a command that the dispatcher already
+// gave up on (codex review of PR #26 round 1 #6).
+//
+// started_at IS NULL gate (codex review of PR #26 round 4 #5): the agent
+// GET handler stamps started_at when it claims a row. Once claimed, the
+// agent may be mid-execution and cancelling here would race the
+// /results POST — let the agent's eventual terminal status win. The
+// federation row's dispatch timeout still bounds how long Edge waits;
+// after that elapses we report agent_unreachable but DO NOT clobber the
+// agent's row.
+func (*DBCommandStore) CancelAgentCommand(ctx context.Context, agentCmdID, reason string) error {
 	now := time.Now().Unix()
 	_, err := db.DB.Exec(`
 		UPDATE device_commands
 		SET status = 'failed', output = ?, finished_at = ?
-		WHERE id = ? AND status = 'pending'`,
+		WHERE id = ? AND status = 'pending' AND started_at IS NULL`,
 		"federation: "+reason, now, agentCmdID,
 	)
 	if err != nil {
@@ -338,7 +406,7 @@ func (DBCommandStore) CancelAgentCommand(ctx context.Context, agentCmdID, reason
 }
 
 // MarkCancelledIfReceived CAS-transitions received → cancelled.
-func (DBCommandStore) MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (bool, error) {
+func (*DBCommandStore) MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (bool, error) {
 	now := time.Now().Unix()
 	res, err := db.DB.Exec(`
 		UPDATE commands
@@ -357,7 +425,7 @@ func (DBCommandStore) MarkCancelledIfReceived(ctx context.Context, correlationID
 }
 
 // MarkResult CAS-transitions any non-terminal state → succeeded|failed|cancelled.
-func (DBCommandStore) MarkResult(ctx context.Context, correlationID, status, message string) (bool, error) {
+func (*DBCommandStore) MarkResult(ctx context.Context, correlationID, status, message string) (bool, error) {
 	if status != "succeeded" && status != "failed" && status != "cancelled" {
 		return false, fmt.Errorf("commands: mark result %s: invalid status %q", correlationID, status)
 	}

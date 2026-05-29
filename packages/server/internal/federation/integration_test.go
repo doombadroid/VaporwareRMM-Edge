@@ -197,7 +197,7 @@ func TestFederation_F3_FullFlow(t *testing.T) {
 		auditPaired: func(edgeID, vantageURL string) {
 			events.AuditLogTenantSync("default", "system", "federation.paired", "federation", edgeID, "paired with "+vantageURL, "")
 		},
-		startLoop: func(c *Client, _ time.Duration) {
+		startLoop: func(c *Client, _ time.Duration, _ string) {
 			rt = NewRuntime(c, 20*time.Millisecond) // fast for test; ignore registered interval
 			rt.Start(context.Background())
 		},
