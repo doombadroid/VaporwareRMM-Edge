@@ -109,6 +109,19 @@ func (r *Runtime) dispatchTick(ctx context.Context) {
 	if r.commandStore == nil {
 		return
 	}
+	// Gate on cancel-signal completeness (Decision 6 / F4b — see
+	// VaporwareRMM-Vantage#4 round 4 #3 + round 5 #1). When the last poll
+	// did NOT carry an authoritative cancel signal, a local 'received' row
+	// may have been operator-cancelled at Vantage without the
+	// correlation_id appearing in cancelled_correlation_ids. Skipping the
+	// tick keeps the row in 'received' until the next poll yields a
+	// complete signal — at which point either the row is cancelled
+	// (caught by pollOnce above) or the signal confirms it's safe to
+	// dispatch. The poll loop continues regardless; this just defers
+	// per-row dispatch.
+	if !r.CancelSignalComplete() {
+		return
+	}
 	received, err := r.commandStore.PickReceived(ctx, DispatchPickLimit)
 	if err != nil {
 		slog.Error("dispatcher: pick received failed", "error", err)

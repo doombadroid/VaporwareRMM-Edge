@@ -314,6 +314,14 @@ type CommandStore interface {
 	// transitioned bool tells the dispatcher whether to push the
 	// command.result event.
 	MarkResult(ctx context.Context, correlationID, status, message string) (transitioned bool, err error)
+
+	// MarkCancelledIfReceived transitions state='received' → 'cancelled'
+	// via CAS, returning transitioned=true on the winning UPDATE. The poll
+	// handler calls this for every correlation_id in the response's
+	// cancelled_correlation_ids list BEFORE dispatch — a command already
+	// past 'received' (delivered_to_endpoint or beyond) was handed to the
+	// agent and runs to completion (Decision 6 cancel-window cutoff).
+	MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (transitioned bool, err error)
 }
 
 // ReceivedCommand is the dispatcher's view of a single state='received' row

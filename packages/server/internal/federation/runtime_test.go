@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -75,6 +76,9 @@ func (m *memCommandStore) MarkDeliveredToEndpoint(_ context.Context, _ string) (
 	return false, nil
 }
 func (m *memCommandStore) MarkResult(_ context.Context, _, _, _ string) (bool, error) {
+	return false, nil
+}
+func (m *memCommandStore) MarkCancelledIfReceived(_ context.Context, _, _ string) (bool, error) {
 	return false, nil
 }
 
@@ -163,8 +167,24 @@ func (s *dispatchableCommandStore) finishAgentCmd(id, status, output string) {
 }
 
 // CommandStore implementation
-func (s *dispatchableCommandStore) PersistReceived(_ context.Context, _ []Command) ([]string, error) {
-	return nil, nil
+func (s *dispatchableCommandStore) PersistReceived(_ context.Context, cmds []Command) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	newIDs := []string{}
+	for _, cmd := range cmds {
+		if _, exists := s.cmds[cmd.CorrelationID]; exists {
+			continue
+		}
+		s.cmds[cmd.CorrelationID] = &memCmd{
+			correlationID:    cmd.CorrelationID,
+			targetEndpointID: cmd.TargetEndpointID,
+			commandType:      cmd.CommandType,
+			commandParams:    cmd.CommandParams,
+			state:            "received",
+		}
+		newIDs = append(newIDs, cmd.CorrelationID)
+	}
+	return newIDs, nil
 }
 
 func (s *dispatchableCommandStore) PickReceived(_ context.Context, limit int) ([]ReceivedCommand, error) {
@@ -263,6 +283,19 @@ func (s *dispatchableCommandStore) MarkResult(_ context.Context, correlationID, 
 	return true, nil
 }
 
+func (s *dispatchableCommandStore) MarkCancelledIfReceived(_ context.Context, correlationID, message string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.cmds[correlationID]
+	if !ok || c.state != "received" {
+		return false, nil
+	}
+	c.state = "cancelled"
+	c.resultStatus = "cancelled"
+	c.resultMessage = message
+	return true, nil
+}
+
 func (s *dispatchableCommandStore) cmdState(correlationID string) (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -338,7 +371,7 @@ func TestDispatcher_RestartServiceLinux_Succeeds(t *testing.T) {
 		CommandType:      "restart_service",
 		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
 	})
-	rt := NewRuntime(c, time.Hour) // long poll interval; we only test dispatcher
+	rt := NewRuntime(c, 5*time.Millisecond) // short poll: first poll arms cancelSignalComplete
 	rt.SetCommandStore(store)
 	rt.Start(context.Background())
 	defer rt.Stop()
@@ -394,7 +427,7 @@ func TestDispatcher_EndpointUnknown_Fails(t *testing.T) {
 		CommandType:      "restart_service",
 		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
 	})
-	rt := NewRuntime(c, time.Hour)
+	rt := NewRuntime(c, 5*time.Millisecond)
 	rt.SetCommandStore(store)
 	rt.Start(context.Background())
 	defer rt.Stop()
@@ -412,6 +445,164 @@ func TestDispatcher_EndpointUnknown_Fails(t *testing.T) {
 	}
 }
 
+// f4bPollWithCancelHandler returns a poll handler that hands out commands +
+// cancelled_correlation_ids per call. Useful for cancel-signal tests where
+// the runtime needs to receive both lists in one poll cycle.
+func f4bPollWithCancelHandler(t *testing.T, cmds []Command, cancelled []string, complete bool, ec *eventCapture, ackCap *ackCapture) http.HandlerFunc {
+	var pollCalls int64
+	return func(w http.ResponseWriter, r *http.Request) {
+		t.Helper()
+		switch r.URL.Path {
+		case "/api/edge/poll":
+			outCmds := []Command{}
+			outCancelled := []string{}
+			if atomic.AddInt64(&pollCalls, 1) == 1 {
+				outCmds = cmds
+				outCancelled = cancelled
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"vantage_version":           "0.1.0",
+				"audit_chain_head":          map[string]any{"seq": 1, "signature": "v"},
+				"commands":                  outCmds,
+				"cancelled_correlation_ids": outCancelled,
+				"cancel_signal_complete":    complete,
+				"next_poll_after_seconds":   0,
+			})
+		case "/api/edge/commands/ack":
+			var body AckCommandsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if ackCap != nil {
+				ackCap.mu.Lock()
+				ackCap.batches = append(ackCap.batches, body.AckedCorrelationIDs)
+				ackCap.mu.Unlock()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"acked": len(body.AckedCorrelationIDs)})
+		case "/api/edge/events":
+			var body EventsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if ec != nil {
+				ec.mu.Lock()
+				ec.es = append(ec.es, body.Events...)
+				ec.mu.Unlock()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"accepted": len(body.Events), "rejected": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+// TestRuntime_CancelSignal_DropsReceivedBeforeDispatch: a poll that delivers
+// a command AND its cancellation in the same cycle transitions the local
+// row to 'cancelled' BEFORE the dispatcher dispatches it. command.result
+// (status=cancelled) is pushed back so Vantage's signal stops replaying.
+func TestRuntime_CancelSignal_DropsReceivedBeforeDispatch(t *testing.T) {
+	withFastDispatcher(t)
+	ec := &eventCapture{}
+	ackCap := &ackCapture{}
+	cmd := Command{
+		CorrelationID: "cid-cxl", TargetEndpointID: "host-1",
+		CommandType:   "restart_service",
+		CommandParams: json.RawMessage(`{"service_name":"nginx"}`),
+	}
+	h := f4bPollWithCancelHandler(t, []Command{cmd}, []string{"cid-cxl"}, true, ec, ackCap)
+	c, _ := runtimeClient(t, h)
+	store := newDispatchableStore()
+	store.seedDevice("host-1", "linux-server", "host1")
+	rt := NewRuntime(c, 5*time.Millisecond)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	// Wait for the persist + cancel-signal application.
+	if !waitFor(t, 2*time.Second, func() bool {
+		st, _ := store.cmdState("cid-cxl")
+		return st == "cancelled"
+	}) {
+		st, msg := store.cmdState("cid-cxl")
+		t.Fatalf("cmd not cancelled; state=%s msg=%s", st, msg)
+	}
+	// command.result with status=cancelled must be observed.
+	if !waitFor(t, 2*time.Second, func() bool {
+		for _, e := range ec.snapshot() {
+			if e.CorrelationID == "cid-cxl" && e.Type == EventCommandResult {
+				var p struct{ Status string }
+				_ = json.Unmarshal(e.Payload, &p)
+				if p.Status == CommandResultCancelled {
+					return true
+				}
+			}
+		}
+		return false
+	}) {
+		t.Errorf("command.result(cancelled) confirmation not observed: %+v", ec.snapshot())
+	}
+	// Dispatcher must NOT have queued an agent command (no agent_cmds for host-1).
+	store.mu.Lock()
+	for id := range store.agentCmds {
+		if strings.Contains(id, "host-1") {
+			store.mu.Unlock()
+			t.Fatalf("dispatcher queued agent command after cancel-signal: %s", id)
+		}
+	}
+	store.mu.Unlock()
+}
+
+// TestRuntime_CancelSignalIncomplete_GatesDispatcher: a poll with
+// cancel_signal_complete=false signals Vantage's signal is degraded; the
+// dispatcher MUST NOT dispatch local 'received' rows until a subsequent
+// poll confirms a complete signal.
+func TestRuntime_CancelSignalIncomplete_GatesDispatcher(t *testing.T) {
+	withFastDispatcher(t)
+	ec := &eventCapture{}
+	// Always returns cancel_signal_complete=false, no commands, no cancels.
+	h := func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/edge/poll":
+			writeJSON(w, http.StatusOK, map[string]any{
+				"vantage_version":           "0.1.0",
+				"audit_chain_head":          map[string]any{"seq": 1, "signature": "v"},
+				"commands":                  []any{},
+				"cancelled_correlation_ids": []any{},
+				"cancel_signal_complete":    false,
+				"next_poll_after_seconds":   0,
+			})
+		case "/api/edge/events":
+			var body EventsRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			ec.mu.Lock()
+			ec.es = append(ec.es, body.Events...)
+			ec.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"accepted": len(body.Events), "rejected": []any{}})
+		}
+	}
+	c, _ := runtimeClient(t, h)
+	store := newDispatchableStore()
+	store.seedDevice("host-1", "linux-server", "host1")
+	store.seedReceived(ReceivedCommand{
+		CorrelationID:    "cid-gated",
+		TargetEndpointID: "host-1",
+		CommandType:      "restart_service",
+		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
+	})
+	rt := NewRuntime(c, 5*time.Millisecond)
+	rt.SetCommandStore(store)
+	rt.Start(context.Background())
+	defer rt.Stop()
+
+	// Give the dispatcher plenty of ticks to run. The row should stay
+	// 'received' because cancel_signal_complete=false gates the tick.
+	time.Sleep(50 * time.Millisecond)
+	if st, _ := store.cmdState("cid-gated"); st != "received" {
+		t.Errorf("state=%s, want received (dispatcher should be gated on cancel_signal_complete=false)", st)
+	}
+	if !waitFor(t, 2*time.Second, func() bool {
+		return !rt.CancelSignalComplete()
+	}) {
+		t.Errorf("cancelSignalComplete=true after degraded poll; want false")
+	}
+}
+
 // TestDispatcher_UnsupportedOSClass_Fails: a device whose os_class is not
 // in the restart_service support list fails with unsupported_os_class.
 func TestDispatcher_UnsupportedOSClass_Fails(t *testing.T) {
@@ -426,7 +617,7 @@ func TestDispatcher_UnsupportedOSClass_Fails(t *testing.T) {
 		CommandType:      "restart_service",
 		CommandParams:    json.RawMessage(`{"service_name":"nginx"}`),
 	})
-	rt := NewRuntime(c, time.Hour)
+	rt := NewRuntime(c, 5*time.Millisecond)
 	rt.SetCommandStore(store)
 	rt.Start(context.Background())
 	defer rt.Stop()

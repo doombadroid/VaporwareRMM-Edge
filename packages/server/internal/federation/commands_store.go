@@ -210,6 +210,25 @@ func (DBCommandStore) MarkDeliveredToEndpoint(ctx context.Context, correlationID
 	return ra > 0, nil
 }
 
+// MarkCancelledIfReceived CAS-transitions received → cancelled.
+func (DBCommandStore) MarkCancelledIfReceived(ctx context.Context, correlationID, message string) (bool, error) {
+	now := time.Now().Unix()
+	res, err := db.DB.Exec(`
+		UPDATE commands
+		SET state = 'cancelled', result_status = 'cancelled', result_message = ?, terminal_at = ?
+		WHERE correlation_id = ? AND state = 'received'`,
+		message, now, correlationID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("commands: mark cancelled-if-received %s: %w", correlationID, err)
+	}
+	ra, raerr := res.RowsAffected()
+	if raerr != nil {
+		return false, fmt.Errorf("commands: mark cancelled-if-received %s: rows affected: %w", correlationID, raerr)
+	}
+	return ra > 0, nil
+}
+
 // MarkResult CAS-transitions any non-terminal state → succeeded|failed|cancelled.
 func (DBCommandStore) MarkResult(ctx context.Context, correlationID, status, message string) (bool, error) {
 	if status != "succeeded" && status != "failed" && status != "cancelled" {

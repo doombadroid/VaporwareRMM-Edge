@@ -33,13 +33,14 @@ type Runtime struct {
 	wg      sync.WaitGroup
 	running bool
 
-	statusMu         sync.RWMutex
-	connected        bool
-	lastSync         time.Time
-	lastErr          error
-	lastErrAt        time.Time
-	pollCount        int
-	recoveryRequired bool
+	statusMu             sync.RWMutex
+	connected            bool
+	lastSync             time.Time
+	lastErr              error
+	lastErrAt            time.Time
+	pollCount            int
+	recoveryRequired     bool
+	cancelSignalComplete bool
 
 	// onPollComplete, when non-nil, fires after each poll cycle finishes
 	// (success or failure). Test-only synchronisation hook.
@@ -50,6 +51,15 @@ type Runtime struct {
 // DefaultPollInterval. The commandStore is optional — nil disables F4b
 // command persistence and ack (the wiring layer in production sets it;
 // runtime tests that don't exercise commands can leave it nil).
+//
+// cancelSignalComplete defaults to false: the Edge holds dispatch until
+// the first successful poll confirms an authoritative cancel signal. A
+// process restart with state='received' rows left over from a prior run
+// would otherwise dispatch commands that may have been operator-cancelled
+// at Vantage while the Edge was offline (Decision 6 — best-effort cancel
+// is preserved across restarts). The first poll's value sticks via the
+// cancel-signal handling in pollOnce; thereafter dispatcher ticks unless
+// a subsequent poll explicitly degrades the signal.
 func NewRuntime(client *Client, interval time.Duration) *Runtime {
 	if interval <= 0 {
 		interval = DefaultPollInterval
@@ -202,6 +212,15 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 	// persist succeeds but ack fails, Vantage re-delivers on the next
 	// poll and the Edge dedupes via correlation_id UNIQUE; if ack
 	// succeeded but persist failed, the row is lost — so persist FIRST).
+	// Record cancel-signal completeness so the dispatcher can gate its
+	// tick. cancel_signal_complete=false means Vantage withheld this
+	// cycle's signal (DB error or truncation); dispatching a local
+	// 'received' row might run a command that Vantage already cancelled
+	// — see VaporwareRMM-Vantage#4 round 4 #3 / round 5 #1.
+	r.statusMu.Lock()
+	r.cancelSignalComplete = resp.CancelSignalComplete
+	r.statusMu.Unlock()
+
 	if r.commandStore != nil && len(resp.Commands) > 0 {
 		newIDs, perr := r.commandStore.PersistReceived(ctx, resp.Commands)
 		if perr != nil {
@@ -231,9 +250,49 @@ func (r *Runtime) pollOnce(ctx context.Context) time.Duration {
 			}
 		}
 	}
-	if len(resp.CancelledCorrelationIDs) > 0 {
-		slog.Info("federation poll: received cancel signal",
-			"count", len(resp.CancelledCorrelationIDs),
+	// F4b cancel-signal honor (Decision 6): for each correlation_id Vantage
+	// reports as cancelled, transition the local row 'received' → 'cancelled'
+	// BEFORE the dispatcher picks it up. Rows already past 'received'
+	// (delivered_to_endpoint, executing, terminal) ignore the signal and run
+	// to completion — Vantage either widens its CAS to accept the eventual
+	// terminal result (which lands on the cancelled row as an
+	// executed_after_cancel audit, see VaporwareRMM-Vantage#4) or refuses
+	// cancellation at the API tier altogether for delivered_to_endpoint+.
+	if r.commandStore != nil && len(resp.CancelledCorrelationIDs) > 0 {
+		var cancelled, ignored int
+		for _, cid := range resp.CancelledCorrelationIDs {
+			t, err := r.commandStore.MarkCancelledIfReceived(ctx, cid, "cancelled by operator via vantage cancel signal")
+			if err != nil {
+				slog.Error("federation poll: mark cancelled-if-received", "error", err, "correlation_id", cid)
+				continue
+			}
+			if t {
+				cancelled++
+				events.AuditLogTenantSync("default", "system", "command.cancelled", "command", cid, "cancelled by vantage signal before dispatch", "")
+				// Confirm the cancellation back to Vantage so the signal
+				// stops replaying in subsequent poll responses
+				// (VaporwareRMM-Vantage#4 round 2 #6 — cancellation_
+				// confirmed_at filter on the cancel signal). status=
+				// cancelled is accepted by Vantage's events handler;
+				// MarkTerminal's CAS misses because the row is already
+				// cancelled, so the confirmation lands as a confirmed
+				// signal, not a state change.
+				r.emitLifecycleEvent(ctx, EventCommandResult, cid, map[string]any{
+					"status":  CommandResultCancelled,
+					"message": "edge dropped before dispatch",
+				})
+			} else {
+				ignored++
+			}
+		}
+		if cancelled > 0 || ignored > 0 {
+			slog.Info("federation poll: applied cancel signal",
+				"cancelled", cancelled,
+				"ignored_past_received", ignored,
+				"cancel_signal_complete", resp.CancelSignalComplete)
+		}
+	} else if !resp.CancelSignalComplete {
+		slog.Info("federation poll: cancel signal degraded; dispatcher will skip this cycle",
 			"cancel_signal_complete", resp.CancelSignalComplete)
 	}
 
@@ -286,6 +345,16 @@ func (r *Runtime) IsConnected() bool {
 	r.statusMu.RLock()
 	defer r.statusMu.RUnlock()
 	return r.connected
+}
+
+// CancelSignalComplete reports the last poll's cancel_signal_complete flag.
+// false means Vantage withheld this cycle's signal; the dispatcher gates
+// its tick on this to avoid dispatching a row that may have been operator-
+// cancelled without the Edge seeing the cancellation correlation_id.
+func (r *Runtime) CancelSignalComplete() bool {
+	r.statusMu.RLock()
+	defer r.statusMu.RUnlock()
+	return r.cancelSignalComplete
 }
 
 // LastSuccessfulSync returns the time of the most recent successful poll
