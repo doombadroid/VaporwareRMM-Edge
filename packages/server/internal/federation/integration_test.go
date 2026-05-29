@@ -21,6 +21,10 @@ import (
 // head + checkpoint wiring runs for real. Mirrors events.setupTestDB.
 func setupIntegrationDB(t *testing.T) {
 	t.Helper()
+	// Stash the TestMain-shared db.DB so we can restore it on cleanup.
+	// Re-running db.Init() in cleanup created subtly-different SQLite
+	// memory instances; preserving the original pointer is simpler.
+	oldDB := db.DB
 	if os.Getenv("DATABASE_URL") == "" {
 		os.Setenv("DATABASE_PATH", filepath.Join(t.TempDir(), "fed_integration.db"))
 	}
@@ -34,6 +38,7 @@ func setupIntegrationDB(t *testing.T) {
 		if db.DB != nil && os.Getenv("DATABASE_URL") == "" {
 			db.DB.Close()
 		}
+		db.DB = oldDB
 	})
 }
 

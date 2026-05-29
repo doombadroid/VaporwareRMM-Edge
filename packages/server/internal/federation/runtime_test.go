@@ -791,6 +791,13 @@ func TestRuntime_HonorsRetryAfter(t *testing.T) {
 	var times []time.Time
 	first := true
 	h := func(w http.ResponseWriter, r *http.Request) {
+		// Only count /poll requests — the tag-sync goroutine also hits the
+		// test server now, and those calls would otherwise inflate `times`
+		// and defeat the cadence assertion.
+		if r.URL.Path != "/api/edge/poll" {
+			writeJSON(w, http.StatusOK, map[string]any{"synced_tags": 0, "synced_memberships": 0})
+			return
+		}
 		mu.Lock()
 		times = append(times, time.Now())
 		rl := first

@@ -95,6 +95,12 @@ func (r *Runtime) Start(ctx context.Context) {
 		r.wg.Add(1)
 		go r.runDispatcher(cctx)
 	}
+	// F4b tag sync (Decision 7): wipe-and-replace Vantage's mirror of
+	// this Edge's tag → device_ids map on every TagSyncInterval. No
+	// CommandStore dependency — the device tag CSV is the existing
+	// pre-federation column in devices.tags.
+	r.wg.Add(1)
+	go r.runTagSync(cctx)
 }
 
 // Stop cancels the poll goroutine and waits for it to exit. Safe to call
