@@ -1289,6 +1289,77 @@ func RunMigrations(dialect string) error {
 			);
 			CREATE INDEX IF NOT EXISTS idx_vantage_checkpoints_recorded_at ON vantage_audit_checkpoints(recorded_at);`,
 		},
+		{
+			Version: "054",
+			Name:    "f4b_commands_table",
+			// F4b federation (#22 Q1/Q4/Q5/Q6). Edge-side mirror of the
+			// command lifecycle. Vantage owns the authoritative queue; the
+			// Edge persists every command it receives via /api/edge/poll
+			// before dispatching to the agent (Decision 1: Vantage primary +
+			// Edge mirror; Decision 2: persist-then-ack).
+			//
+			// Edge state machine is smaller than Vantage's: the operator-
+			// facing queued/delivered_to_edge/expired states live on Vantage.
+			// On Edge, a command starts at 'received' (persisted from poll,
+			// not yet dispatched), moves through delivered_to_endpoint and
+			// optionally 'executing' (kept in CHECK for forward compat; F4b
+			// dispatch transitions delivered_to_endpoint→succeeded|failed
+			// directly because the agent's polling RPC has no started signal),
+			// and terminates at succeeded|failed|cancelled. 'cancelled' is the
+			// F4b cancel-signal landing state — Vantage's poll response carries
+			// cancelled_correlation_ids and the Edge drops the row before
+			// dispatch (Decision 6 cancel-window restoration; see
+			// VaporwareRMM-Vantage#3).
+			//
+			// correlation_id is UNIQUE — Decision 4 idempotency anchor.
+			// ON CONFLICT (correlation_id) DO NOTHING in the poll handler
+			// dedupes re-deliveries (Vantage may re-poll a delivered_to_edge
+			// row if a prior ack was lost).
+			//
+			// command_params is JSONB on Postgres for structured query and
+			// TEXT on SQLite. id is INTEGER AUTOINCREMENT vs BIGSERIAL per
+			// the dialect-split convention from migration 053.
+			SQL: `CREATE TABLE IF NOT EXISTS commands (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				correlation_id TEXT NOT NULL UNIQUE,
+				target_endpoint_id TEXT NOT NULL,
+				command_type TEXT NOT NULL CHECK (command_type IN ('restart_service')),
+				command_params TEXT NOT NULL,
+				state TEXT NOT NULL CHECK (state IN (
+					'received', 'delivered_to_endpoint', 'executing',
+					'succeeded', 'failed', 'cancelled'
+				)),
+				result_status TEXT,
+				result_message TEXT,
+				received_at BIGINT NOT NULL,
+				delivered_to_endpoint_at BIGINT,
+				executing_at BIGINT,
+				terminal_at BIGINT
+			);
+			CREATE INDEX IF NOT EXISTS idx_commands_state_active ON commands(state)
+				WHERE state IN ('received', 'delivered_to_endpoint', 'executing');
+			CREATE INDEX IF NOT EXISTS idx_commands_endpoint ON commands(target_endpoint_id);`,
+			PostgresSQL: `CREATE TABLE IF NOT EXISTS commands (
+				id BIGSERIAL PRIMARY KEY,
+				correlation_id TEXT NOT NULL UNIQUE,
+				target_endpoint_id TEXT NOT NULL,
+				command_type TEXT NOT NULL CHECK (command_type IN ('restart_service')),
+				command_params JSONB NOT NULL,
+				state TEXT NOT NULL CHECK (state IN (
+					'received', 'delivered_to_endpoint', 'executing',
+					'succeeded', 'failed', 'cancelled'
+				)),
+				result_status TEXT,
+				result_message TEXT,
+				received_at BIGINT NOT NULL,
+				delivered_to_endpoint_at BIGINT,
+				executing_at BIGINT,
+				terminal_at BIGINT
+			);
+			CREATE INDEX IF NOT EXISTS idx_commands_state_active ON commands(state)
+				WHERE state IN ('received', 'delivered_to_endpoint', 'executing');
+			CREATE INDEX IF NOT EXISTS idx_commands_endpoint ON commands(target_endpoint_id);`,
+		},
 	}
 
 	for _, m := range migrations {
